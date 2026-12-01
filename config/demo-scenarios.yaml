@@ -1,0 +1,66 @@
+# Demo scenarios (docs/INTEGRATION.md §10).
+# Served by core at GET /api/demo/scenarios; POST /api/demo/trigger {scenarioId} performs the REAL request
+# against DEMO_APP_URL (the deployed nexus-demo-shop). SKUs come from demo-app/src/catalog.ts.
+scenarios:
+  - id: b1-coupon
+    title: "B1 · Cupón inexistente rompe el checkout"
+    description: >-
+      Un cliente intenta pagar con el cupón "NOEXISTE". applyCoupon (src/pricing.ts) lee
+      COUPONS[code].percent de un cupón que no existe y lanza TypeError: el checkout responde 500.
+      Regla de negocio: los cupones desconocidos se ignoran con una advertencia y nunca rompen el checkout.
+    request:
+      method: POST
+      path: /api/checkout
+      body:
+        items:
+          - sku: CAM-001
+            quantity: 1
+        couponCode: NOEXISTE
+        currency: COP
+
+  - id: b2-quantity
+    title: "B2 · Cantidad con coma decimal (\"2,5\")"
+    description: >-
+      El formulario envía la cantidad tal como la escribió el cliente: "2,5". parseQuantity (src/pricing.ts)
+      devuelve NaN y computeTotals lanza RangeError("Invalid total…"): el checkout responde 500.
+      Mismo componente que B1 (pricing) → recurrencia. Regla: las cantidades son enteros de 1 a 99.
+    request:
+      method: POST
+      path: /api/checkout
+      body:
+        items:
+          - sku: TAZ-002
+            quantity: "2,5"
+        currency: COP
+
+  - id: b3-currency
+    title: "B3 · Moneda no soportada (EUR)"
+    description: >-
+      Un cliente europeo pide el total en EUR. formatMoney (src/currency.ts) lee CURRENCIES[c].symbol de una
+      moneda que no existe y lanza TypeError: el checkout responde 500. Regla: solo COP y USD están soportadas;
+      cualquier otra moneda debe responder HTTP 400 con un mensaje claro.
+    request:
+      method: POST
+      path: /api/checkout
+      body:
+        items:
+          - sku: CAM-001
+            quantity: 1
+        currency: EUR
+
+  - id: ok-checkout
+    title: "OK · Compra válida (control)"
+    description: >-
+      Pedido válido con un cupón existente (BIENVENIDA10) en COP. Debe responder 200 con subtotal, descuento,
+      total y formato; sirve para comprobar que la tienda funciona y no genera incidentes.
+    request:
+      method: POST
+      path: /api/checkout
+      body:
+        items:
+          - sku: CAM-001
+            quantity: 2
+          - sku: STK-003
+            quantity: 3
+        couponCode: BIENVENIDA10
+        currency: COP

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.nexus-data/
+demo-app/
+.env
+.env.local
+*.log
+.DS_Store
+.vite/
+coverage/
+__pycache__/
+.venv/

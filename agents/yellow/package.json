@@ -1,0 +1,17 @@
+{
+  "name": "@nexus/agent-yellow",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --clear-screen=false src/main.ts",
+    "start": "tsx src/main.ts",
+    "test": "vitest run --passWithNoTests",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@nexus/agent-sdk": "workspace:*",
+    "@nexus/contracts": "workspace:*",
+    "zod": "^4.6.7"
+  }
+}

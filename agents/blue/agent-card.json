@@ -1,0 +1,117 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "BLUE — Software Analyst",
+  "description": "Analiza incidentes, identifica la causa raíz y patrones recurrentes, y diseña planes de solución estructurados.",
+  "url": "http://localhost:4101/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "blue",
+          "displayName": "BLUE",
+          "role": "Software Analyst",
+          "color": "#3B82F6",
+          "icon": "scan-search",
+          "responsibility": "Analizar problemas y diseñar planes de solución; detectar errores recurrentes y recomendar soluciones estructurales.",
+          "capabilities": [
+            "incident.analyze"
+          ],
+          "tools": [
+            {
+              "id": "repo.clone_readonly",
+              "description": "Clon anónimo de solo lectura (sin credenciales de escritura)"
+            },
+            {
+              "id": "repo.search",
+              "description": "Búsqueda de símbolos y archivos del stack trace"
+            },
+            {
+              "id": "repo.read_file",
+              "description": "Lectura de archivos del repositorio"
+            },
+            {
+              "id": "brain.context",
+              "description": "Contexto del Company Brain inyectado por NEXUS según su scope"
+            },
+            {
+              "id": "llm.structured",
+              "description": "Razonamiento con salida estructurada (Plan)"
+            }
+          ],
+          "permissions": [
+            "repo:read",
+            "brain:read",
+            "bus:send"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Project",
+              "Application",
+              "Repository",
+              "Service",
+              "Component",
+              "File",
+              "BusinessRule",
+              "Decision",
+              "Incident",
+              "KnownIssue",
+              "Solution",
+              "Pattern",
+              "Library"
+            ],
+            "edgeTypes": [],
+            "maxHops": 2,
+            "maxNodes": 40,
+            "fields": {},
+            "includeSimilarIncidents": true,
+            "includeHistory": false
+          },
+          "constraints": {
+            "timeoutSec": 900,
+            "maxConcurrency": 1,
+            "maxLlmCallsPerTask": 3,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": []
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "incident.analyze",
+      "name": "Analizar incidente",
+      "description": "Analiza un incidente con el código (solo lectura) y el Company Brain; devuelve un plan estructurado. Revisa el plan si recibe un informe de QA.",
+      "tags": [
+        "analysis",
+        "root-cause",
+        "planning"
+      ]
+    }
+  ]
+}

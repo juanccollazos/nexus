@@ -1,0 +1,118 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "YELLOW — Quality Assurance Engineer",
+  "description": "Ejecuta la suite de pruebas, genera pruebas de regresión a partir de los criterios de aceptación y aprueba o devuelve los cambios con evidencias.",
+  "url": "http://localhost:4103/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "yellow",
+          "displayName": "YELLOW",
+          "role": "Quality Assurance Engineer",
+          "color": "#EAB308",
+          "icon": "flask-conical",
+          "responsibility": "Garantizar la calidad: probar, ampliar la suite de pruebas y autorizar el despliegue solo si se cumplen los criterios.",
+          "capabilities": [
+            "qa.validate"
+          ],
+          "tools": [
+            {
+              "id": "repo.checkout",
+              "description": "Checkout de la rama del PR en su workspace"
+            },
+            {
+              "id": "test.run",
+              "description": "Ejecución de Vitest con reporte JSON"
+            },
+            {
+              "id": "test.generate",
+              "description": "Generación de pruebas de regresión desde criterios de aceptación"
+            },
+            {
+              "id": "git.push_tests",
+              "description": "Push SOLO de archivos tests/** a la rama del PR (nunca a main)"
+            },
+            {
+              "id": "github.status",
+              "description": "Commit status nexus/qa"
+            },
+            {
+              "id": "nexus.approve",
+              "description": "Registrar aprobación QA ligada al SHA"
+            }
+          ],
+          "permissions": [
+            "repo:read",
+            "repo:tests:write",
+            "repo:status:write",
+            "qa:approve",
+            "brain:read",
+            "bus:send"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Repository",
+              "Component",
+              "File",
+              "BusinessRule",
+              "TestCase"
+            ],
+            "edgeTypes": [],
+            "maxHops": 1,
+            "maxNodes": 25,
+            "fields": {},
+            "includeSimilarIncidents": false,
+            "includeHistory": false
+          },
+          "constraints": {
+            "timeoutSec": 1200,
+            "maxConcurrency": 1,
+            "maxLlmCallsPerTask": 3,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": [
+              "tests/"
+            ]
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "qa.validate",
+      "name": "Validar cambios",
+      "description": "Checkout del PR, ejecución de tests existentes y nuevos, veredicto pass/fail con informe estructurado; aprueba el SHA final.",
+      "tags": [
+        "qa",
+        "testing",
+        "approval"
+      ]
+    }
+  ]
+}

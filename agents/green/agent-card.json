@@ -1,0 +1,120 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "GREEN — Knowledge Engineer",
+  "description": "Mantiene actualizado el Company Brain: registra incidentes, causas, soluciones, pruebas, decisiones y patrones al terminar cada ciclo.",
+  "url": "http://localhost:4104/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "green",
+          "displayName": "GREEN",
+          "role": "Knowledge Engineer",
+          "color": "#22C55E",
+          "icon": "brain-circuit",
+          "responsibility": "Único agente autorizado a modificar el Company Brain, mediante change sets validados; sin acceso al repositorio.",
+          "capabilities": [
+            "knowledge.update"
+          ],
+          "tools": [
+            {
+              "id": "nexus.run_record",
+              "description": "Lectura del registro completo de la ejecución"
+            },
+            {
+              "id": "brain.context",
+              "description": "Contexto del Brain (incluye historial de versiones)"
+            },
+            {
+              "id": "brain.propose_changeset",
+              "description": "Envío de change sets al Gatekeeper"
+            },
+            {
+              "id": "llm.structured",
+              "description": "Síntesis de conocimiento a partir de la ejecución"
+            }
+          ],
+          "permissions": [
+            "brain:read",
+            "brain:write",
+            "runs:read",
+            "bus:send"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Company",
+              "Project",
+              "Application",
+              "Repository",
+              "Service",
+              "Component",
+              "File",
+              "Agent",
+              "User",
+              "Process",
+              "BusinessRule",
+              "Decision",
+              "Incident",
+              "KnownIssue",
+              "Solution",
+              "Pattern",
+              "TestCase",
+              "Deployment",
+              "Library"
+            ],
+            "edgeTypes": [],
+            "maxHops": 2,
+            "maxNodes": 80,
+            "fields": {},
+            "includeSimilarIncidents": true,
+            "includeHistory": true
+          },
+          "constraints": {
+            "timeoutSec": 600,
+            "maxConcurrency": 1,
+            "maxLlmCallsPerTask": 3,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": []
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "knowledge.update",
+      "name": "Actualizar conocimiento",
+      "description": "Lee el registro completo de la ejecución y envía un change set validado al Gatekeeper del Company Brain.",
+      "tags": [
+        "knowledge",
+        "graph",
+        "memory"
+      ]
+    }
+  ]
+}

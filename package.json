@@ -1,0 +1,30 @@
+{
+  "name": "nexus",
+  "private": true,
+  "version": "0.1.0",
+  "description": "NEXUS \u2014 Autonomous Agent Orchestration & Project Intelligence Platform",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:core": "pnpm --filter @nexus/core dev",
+    "dev:ui": "pnpm --filter @nexus/ui dev",
+    "seed": "pnpm --filter @nexus/brain seed",
+    "test": "pnpm -r --if-present test",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "tunnel": "node scripts/tunnel.mjs",
+    "demo:reset": "node scripts/demo-reset.mjs",
+    "demo:trigger": "node scripts/demo-trigger.mjs",
+    "demo:autodeploy": "node scripts/demo-autodeploy.mjs",
+    "build:violet": "make -C agents/violet build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "yaml": "^2.9.1"
+  }
+}

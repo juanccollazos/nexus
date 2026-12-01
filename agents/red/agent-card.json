@@ -1,0 +1,129 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "RED — Software Engineer",
+  "description": "Implementa los cambios del plan de BLUE en una rama de trabajo, abre el Pull Request y realiza el merge solo con autorización del gate de QA.",
+  "url": "http://localhost:4102/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "red",
+          "displayName": "RED",
+          "role": "Software Engineer",
+          "color": "#EF4444",
+          "icon": "wrench",
+          "responsibility": "Implementar los cambios solicitados respetando el alcance del plan; único agente con escritura sobre el código fuente.",
+          "capabilities": [
+            "code.implement",
+            "code.merge"
+          ],
+          "tools": [
+            {
+              "id": "repo.clone",
+              "description": "Clon con credenciales de escritura"
+            },
+            {
+              "id": "repo.write_file",
+              "description": "Escritura de archivos en su workspace"
+            },
+            {
+              "id": "git.commit_push",
+              "description": "Commit y push a ramas nexus/* (nunca a main)"
+            },
+            {
+              "id": "github.pull_request",
+              "description": "Crear/actualizar Pull Requests"
+            },
+            {
+              "id": "github.merge",
+              "description": "Merge con SHA esperado, solo con token del gate merge.authorize"
+            },
+            {
+              "id": "llm.structured",
+              "description": "Generación de ediciones de código (reescritura completa de archivos)"
+            }
+          ],
+          "permissions": [
+            "repo:read",
+            "repo:write",
+            "repo:merge",
+            "brain:read",
+            "bus:send",
+            "deploy:trigger"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Repository",
+              "Component",
+              "File",
+              "BusinessRule",
+              "Decision",
+              "Library"
+            ],
+            "edgeTypes": [],
+            "maxHops": 1,
+            "maxNodes": 25,
+            "fields": {},
+            "includeSimilarIncidents": false,
+            "includeHistory": false
+          },
+          "constraints": {
+            "timeoutSec": 900,
+            "maxConcurrency": 1,
+            "maxLlmCallsPerTask": 3,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": [
+              "*"
+            ]
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "code.implement",
+      "name": "Implementar plan",
+      "description": "Aplica el plan en la rama nexus/<runId>, hace commit, push y abre o actualiza el PR.",
+      "tags": [
+        "coding",
+        "git",
+        "pull-request"
+      ]
+    },
+    {
+      "id": "code.merge",
+      "name": "Merge autorizado",
+      "description": "Canjea el token del gate y hace merge del PR exigiendo el SHA aprobado por QA.",
+      "tags": [
+        "merge",
+        "release"
+      ]
+    }
+  ]
+}

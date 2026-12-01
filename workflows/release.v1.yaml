@@ -1,0 +1,56 @@
+# NEXUS Flow — Release protegido (v1). Used as a subworkflow by autonomous-maintenance.
+# No production action happens unless the QA approval recorded in NEXUS matches the exact head SHA.
+id: release
+version: 1
+name: Release protegido
+description: Autorización (aprobación de QA ligada al SHA) → merge en main → verificación del despliegue automático.
+inputs:
+  repo: "owner/name"
+  prNumber: "número del PR"
+  headSha: "SHA aprobado por QA"
+  baseUrl: "origen público de la app"
+  request: "petición original del incidente (para replay)"
+
+nodes:
+  - id: authorize
+    kind: gate
+    name: Autorizar merge
+    description: Policy gate — exige una aprobación de un agente con permiso qa:approve para este PR y este SHA; emite un token de un solo uso.
+    gate: merge.authorize
+    waitSec: 60
+    message: { type: merge.authorization }
+    input:
+      repo: "{{ inputs.repo }}"
+      prNumber: "{{ inputs.prNumber }}"
+      headSha: "{{ inputs.headSha }}"
+      requiredPermission: qa:approve
+      grantToSkill: code.merge
+
+  - id: merge
+    kind: agent
+    name: Merge a main
+    description: RED canjea el token y hace merge exigiendo el SHA aprobado; el merge dispara el auto-deploy.
+    skill: code.merge
+    message: { type: merge.result }
+    timeoutSec: 300
+    retry: { max: 1, backoffSec: 10 }
+    input:
+      repo: "{{ inputs.repo }}"
+      prNumber: "{{ inputs.prNumber }}"
+      headSha: "{{ inputs.headSha }}"
+      mergeToken: "{{ nodes.authorize.output.token }}"
+
+  - id: verify_deploy
+    kind: system
+    name: Verificar despliegue
+    description: Espera a que producción sirva el SHA del merge (/api/version) y repite la petición del incidente.
+    uses: deploy.verify
+    timeoutSec: 900
+    input:
+      baseUrl: "{{ inputs.baseUrl }}"
+      expectedSha: "{{ nodes.merge.output.mergeSha }}"
+      replay: "{{ inputs.request }}"
+
+outputs:
+  mergeSha: "{{ nodes.merge.output.mergeSha }}"
+  deployment: "{{ nodes.verify_deploy.output }}"

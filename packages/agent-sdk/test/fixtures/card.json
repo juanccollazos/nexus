@@ -1,0 +1,127 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "TESTER",
+  "description": "Analiza incidentes, identifica la causa raíz y patrones recurrentes, y diseña planes de solución estructurados.",
+  "url": "http://localhost:4101/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "tester",
+          "displayName": "TESTER",
+          "role": "Software Analyst",
+          "color": "#3B82F6",
+          "icon": "scan-search",
+          "responsibility": "Analizar problemas y diseñar planes de solución; detectar errores recurrentes y recomendar soluciones estructurales.",
+          "capabilities": [
+            "test.echo",
+            "test.slow",
+            "test.fail"
+          ],
+          "tools": [
+            {
+              "id": "repo.clone_readonly",
+              "description": "Clon anónimo de solo lectura (sin credenciales de escritura)"
+            },
+            {
+              "id": "repo.search",
+              "description": "Búsqueda de símbolos y archivos del stack trace"
+            },
+            {
+              "id": "repo.read_file",
+              "description": "Lectura de archivos del repositorio"
+            },
+            {
+              "id": "brain.context",
+              "description": "Contexto del Company Brain inyectado por NEXUS según su scope"
+            },
+            {
+              "id": "llm.structured",
+              "description": "Razonamiento con salida estructurada (Plan)"
+            }
+          ],
+          "permissions": [
+            "repo:read",
+            "brain:read",
+            "bus:send"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Project",
+              "Application",
+              "Repository",
+              "Service",
+              "Component",
+              "File",
+              "BusinessRule",
+              "Decision",
+              "Incident",
+              "KnownIssue",
+              "Solution",
+              "Pattern",
+              "Library"
+            ],
+            "edgeTypes": [],
+            "maxHops": 2,
+            "maxNodes": 40,
+            "fields": {},
+            "includeSimilarIncidents": true,
+            "includeHistory": false
+          },
+          "constraints": {
+            "timeoutSec": 900,
+            "maxConcurrency": 2,
+            "maxLlmCallsPerTask": 2,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": []
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "test.echo",
+      "name": "test.echo",
+      "description": "test.echo",
+      "tags": []
+    },
+    {
+      "id": "test.slow",
+      "name": "test.slow",
+      "description": "test.slow",
+      "tags": []
+    },
+    {
+      "id": "test.fail",
+      "name": "test.fail",
+      "description": "test.fail",
+      "tags": []
+    }
+  ]
+}

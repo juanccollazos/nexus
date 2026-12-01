@@ -1,0 +1,199 @@
+# NEXUS Flow — Autonomous Software Maintenance (v2)
+# v2 = v1 + VIOLET (Security Reviewer, written in Go) running in parallel with QA and scope_check.
+# Adding VIOLET required ZERO changes in apps/core: agent card + policy entry + this workflow version.
+# Detección → Análisis → Implementación → Validación → Despliegue → Actualización del conocimiento.
+#
+# Dependency DAG = explicit `dependsOn` + references `nodes.<id>` found in templates/conditions (inferred).
+# Feedback cycle = `loops` (control back-edge decide → analyze), NOT part of the DAG.
+# Templates: "{{ <JSONata> }}" — a string that is exactly one template yields the raw value; undefined → null.
+id: autonomous-maintenance
+version: 2
+name: Mantenimiento autónomo de software
+description: >-
+  Un incidente de producción dispara el análisis (BLUE), la corrección (RED), la validación (YELLOW)
+  con retroalimentación hacia BLUE si falla, el release protegido (gate de QA → merge → verificación
+  del despliegue) y la actualización del Company Brain (GREEN).
+trigger:
+  event: incident.created
+inputs:
+  incident: "IncidentView — el incidente que disparó la ejecución"
+
+nodes:
+  - id: triage
+    kind: system
+    name: Triage del incidente
+    description: Normaliza el incidente, calcula su firma y ubica componentes y archivos afectados.
+    uses: incident.triage
+    input:
+      incident: "{{ inputs.incident }}"
+
+  - id: reproduce
+    kind: system
+    name: Reproducir en producción
+    description: Repite la petición que falló contra la app desplegada para confirmar el error.
+    uses: http.replay
+    retry: { max: 1, backoffSec: 3 }
+    timeoutSec: 60
+    input:
+      baseUrl: "{{ nodes.triage.output.baseUrl }}"
+      request: "{{ nodes.triage.output.request }}"
+      expect: failure
+
+  - id: similar_incidents
+    kind: system
+    name: Buscar incidentes similares
+    description: Consulta el Company Brain por incidentes con la misma firma o el mismo componente.
+    uses: brain.similar_incidents
+    input:
+      signature: "{{ nodes.triage.output.signature }}"
+      components: "{{ nodes.triage.output.components }}"
+      text: "{{ nodes.triage.output.title }}"
+      excludeKeys: "{{ [nodes.triage.output.incidentKey] }}"
+
+  - id: analyze
+    kind: agent
+    name: Analizar y planificar
+    description: BLUE analiza la causa raíz, consulta el historial y produce un plan estructurado.
+    skill: incident.analyze
+    dependsOn: [reproduce, similar_incidents]
+    message: { type: plan }
+    timeoutSec: 900
+    retry: { max: 1, backoffSec: 10 }
+    context:
+      seeds:
+        components: "{{ nodes.triage.output.components }}"
+        files: "{{ nodes.triage.output.files }}"
+        text: "{{ nodes.triage.output.title }}"
+        signature: "{{ nodes.triage.output.signature }}"
+    input:
+      incident: "{{ nodes.triage.output }}"
+      reproduction: "{{ nodes.reproduce.output }}"
+      similarIncidents: "{{ nodes.similar_incidents.output }}"
+      repo: "{{ nodes.triage.output.repo }}"
+      iteration: "{{ run.iteration }}"
+      feedback: "{{ loop.feedback }}"
+      previousPlan: "{{ loop.previous.analyze.output.plan }}"
+
+  - id: implement
+    kind: agent
+    name: Implementar solución
+    description: RED aplica el plan en una rama, hace commit y abre/actualiza el PR.
+    skill: code.implement
+    message: { type: changes }
+    timeoutSec: 900
+    retry: { max: 1, backoffSec: 10 }
+    context:
+      seeds:
+        files: "{{ nodes.analyze.output.plan.filesInvolved }}"
+        components: "{{ nodes.triage.output.components }}"
+    input:
+      plan: "{{ nodes.analyze.output.plan }}"
+      repo: "{{ nodes.triage.output.repo }}"
+      incidentId: "{{ nodes.triage.output.incidentId }}"
+      iteration: "{{ run.iteration }}"
+      chaos: "{{ run.options.chaos = true and run.iteration = 1 }}"
+
+  - id: qa
+    kind: agent
+    name: Validar calidad
+    description: YELLOW ejecuta la suite, genera pruebas de regresión y emite aprobación o informe de fallos.
+    skill: qa.validate
+    timeoutSec: 1200
+    retry: { max: 1, backoffSec: 10 }
+    context:
+      seeds:
+        files: "{{ nodes.implement.output.changedFiles }}"
+        components: "{{ nodes.triage.output.components }}"
+    input:
+      plan: "{{ nodes.analyze.output.plan }}"
+      changes: "{{ nodes.implement.output }}"
+      incident: "{{ nodes.triage.output }}"
+      iteration: "{{ run.iteration }}"
+
+  - id: scope_check
+    kind: system
+    name: Verificar alcance
+    description: Comprueba que RED solo modificó archivos del plan (o justificó lo contrario).
+    uses: scope.check
+    input:
+      allowed: "{{ nodes.analyze.output.plan.filesInvolved }}"
+      expected: "{{ nodes.analyze.output.plan.expectedChanges.file }}"
+      changed: "{{ nodes.implement.output.changedFiles }}"
+      justified: "{{ nodes.implement.output.outOfScope }}"
+      alwaysAllowed: ["tests/"]
+
+  - id: security
+    kind: agent
+    name: Revisión de seguridad
+    description: VIOLET (agente en Go) revisa el diff del PR en busca de vulnerabilidades, en paralelo con QA.
+    skill: security.review
+    timeoutSec: 600
+    retry: { max: 1, backoffSec: 10 }
+    context:
+      seeds:
+        files: "{{ nodes.implement.output.changedFiles }}"
+        components: "{{ nodes.triage.output.components }}"
+    input:
+      repo: "{{ nodes.implement.output.repo }}"
+      prNumber: "{{ nodes.implement.output.prNumber }}"
+      headSha: "{{ nodes.implement.output.headSha }}"
+      plan: "{{ nodes.analyze.output.plan }}"
+
+  - id: decide
+    kind: condition
+    name: ¿Criterios cumplidos?
+    dependsOn: [qa, scope_check, security]
+    condition: "nodes.qa.output.verdict = 'pass' and nodes.scope_check.output.ok = true and nodes.security.output.verdict != 'fail'"
+
+  - id: release
+    kind: subworkflow
+    name: Release protegido
+    description: Gate de aprobación QA ligado al SHA → merge en main → verificación del auto-deploy.
+    workflow: release
+    version: 1
+    when: "nodes.decide.output.result = true"
+    message: { type: deploy.result }
+    timeoutSec: 1500
+    input:
+      repo: "{{ nodes.qa.output.repo }}"
+      prNumber: "{{ nodes.qa.output.prNumber }}"
+      headSha: "{{ nodes.qa.output.headSha }}"
+      baseUrl: "{{ nodes.triage.output.baseUrl }}"
+      request: "{{ nodes.triage.output.request }}"
+
+  - id: learn
+    kind: agent
+    name: Actualizar Company Brain
+    description: GREEN registra incidente, causa raíz, solución, pruebas, decisiones y patrones.
+    skill: knowledge.update
+    dependsOn: [release]
+    trigger: all_done
+    message: { type: knowledge.update }
+    timeoutSec: 600
+    retry: { max: 1, backoffSec: 10 }
+    context:
+      seeds:
+        components: "{{ nodes.triage.output.components }}"
+        signature: "{{ nodes.triage.output.signature }}"
+        text: "{{ nodes.triage.output.title }}"
+    input:
+      runId: "{{ run.id }}"
+      incident: "{{ nodes.triage.output }}"
+      outcome: "{{ nodes.release.status = 'completed' ? 'resolved' : 'unresolved' }}"
+
+loops:
+  - id: qa_feedback
+    name: Retroalimentación QA → análisis
+    from: decide
+    to: analyze
+    when: "nodes.decide.output.result = false"
+    maxIterations: 3
+    feedback:
+      node: qa
+      messageType: qa.report
+
+outputs:
+  outcome: "{{ nodes.release.status = 'completed' ? 'resolved' : 'unresolved' }}"
+  prUrl: "{{ nodes.implement.output.prUrl }}"
+  mergeSha: "{{ nodes.release.output.mergeSha }}"
+  changesetId: "{{ nodes.learn.output.changesetId }}"

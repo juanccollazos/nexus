@@ -1,0 +1,31 @@
+# NEXUS policy engine — what each agent is GRANTED (admin-controlled).
+# Effective permissions = permissions requested in the agent card ∩ grant below.
+# An agent not listed here gets the `default` grant. Adding a new agent = card + (optionally) an entry here.
+# `secrets` = env var names the launcher (scripts/dev.mjs) hands to the agent process; nothing else is passed.
+default:
+  grant: [brain:read]
+  secrets: []
+
+agents:
+  blue:
+    grant: [repo:read, brain:read, bus:send]
+    secrets: []                 # public repo → anonymous read-only clone; no write credentials at all
+  red:
+    grant: [repo:read, repo:write, repo:merge, brain:read, bus:send, deploy:trigger]
+    secrets: [GITHUB_TOKEN]
+  yellow:
+    grant: [repo:read, repo:tests:write, repo:status:write, qa:approve, brain:read, bus:send]
+    secrets: [GITHUB_TOKEN]
+  green:
+    grant: [brain:read, brain:write, runs:read, bus:send]
+    secrets: []
+  violet:
+    # VIOLET requests bus:send in its card, but it is NOT granted: shown as "denied" in the UI.
+    grant: [repo:read, brain:read]
+    secrets: []
+
+gates:
+  merge.authorize:
+    # An approval from an agent holding this permission, for the exact repo/PR/head SHA, is required.
+    requiredPermission: qa:approve
+    tokenTtlSec: 900
