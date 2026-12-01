@@ -17,7 +17,10 @@ export function registerStream(app: FastifyInstance, events: EventStore, opts: S
     const q = req.query as { runId?: string; after?: string };
     const lastIdHeader = req.headers['last-event-id'];
     const afterRaw = (Array.isArray(lastIdHeader) ? lastIdHeader[0] : lastIdHeader) ?? q.after;
-    const after = afterRaw !== undefined && afterRaw !== '' && Number.isFinite(Number(afterRaw)) ? Number(afterRaw) : null;
+    let after = afterRaw !== undefined && afterRaw !== '' && Number.isFinite(Number(afterRaw)) ? Number(afterRaw) : null;
+    // A cursor beyond the newest event comes from before a data reset (seq restarted): replay everything,
+    // otherwise `seq <= lastSent` would silently drop every live event until seq catches up.
+    if (after !== null && after > events.lastSeq()) after = 0;
     const runId = q.runId || null;
 
     const headers: Record<string, string | number | string[]> = {};

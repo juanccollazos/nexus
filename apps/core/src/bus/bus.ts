@@ -42,6 +42,8 @@ export interface CreateMessageInput {
   target?: { runId: string; nodeId: string } | null;
   /** Node that produced the content (used to expire stale messages on loop resets). */
   source?: { runId: string; nodeId: string } | null;
+  /** Error recorded on the envelope (e.g. a message created already `failed`). */
+  error?: string | null;
 }
 
 interface Row {
@@ -87,7 +89,7 @@ export class Bus {
       createdAt: now,
       deliveredAt: status === 'delivered' || status === 'acknowledged' ? now : null,
       acknowledgedAt: status === 'acknowledged' ? now : null,
-      error: null,
+      error: input.error ?? null,
     };
     this.db
       .prepare(
@@ -110,8 +112,8 @@ export class Bus {
         nextSeq(),
       );
     this.events.emit('message.created', input.rootRunId, { message: env });
-    if (this.registry.get(env.from)) this.registry.addStats(env.from, { messagesSent: 1 });
-    if (status !== 'queued' && this.registry.get(env.to)) this.registry.addStats(env.to, { messagesReceived: 1 });
+    if (status !== 'failed' && this.registry.get(env.from)) this.registry.addStats(env.from, { messagesSent: 1 });
+    if (status !== 'queued' && status !== 'failed' && this.registry.get(env.to)) this.registry.addStats(env.to, { messagesReceived: 1 });
     return env;
   }
 

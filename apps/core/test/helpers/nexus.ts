@@ -1,6 +1,6 @@
 /** Boots a real core (Fastify on port 0, in-memory SQLite, fake Brain) for tests. */
 import type { RunSummary } from '@nexus/contracts';
-import { createNexus, type CreateNexusOptions, type Nexus } from '../../src/app.ts';
+import { createNexus, type CreateNexusOptions, type Nexus, type NexusConfig } from '../../src/app.ts';
 import { ConnectorRegistry, type Connector } from '../../src/connectors/types.ts';
 import { createFakeBrain, type FakeBrain } from '../fakes/brain.ts';
 import { REPO_ROOT } from './fake-agent.ts';
@@ -22,6 +22,8 @@ export async function startNexus(
     useDefaultConnectors?: boolean;
     workflowsDir?: string;
     extra?: Partial<CreateNexusOptions>;
+    /** Overrides of the NexusConfig below (dbFile, demoAppUrl, publicApi, allowedRepos…). */
+    config?: Partial<NexusConfig>;
   } = {},
 ): Promise<TestNexus> {
   const brain = createFakeBrain({ seedDemo: true });
@@ -41,6 +43,12 @@ export async function startNexus(
       ingestToken: INGEST,
       demoRepo: 'juanccollazos/nexus-demo-shop',
       workflowsDir: opts.workflowsDir,
+      // explicit values: tests must not depend on NEXUS_* env vars of the shell (pass `undefined` to use env)
+      publicApi: false,
+      allowRemoteAgents: false,
+      allowedRepos: ['juanccollazos/nexus-demo-shop'],
+      agentWaitSec: 60,
+      ...opts.config,
     },
     {
       brain,

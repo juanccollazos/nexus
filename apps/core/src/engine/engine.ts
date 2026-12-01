@@ -42,6 +42,11 @@ export interface EngineOptions {
   agentWaitPollMs?: number;
   /** Consecutive tasks/get failures tolerated before failing the attempt. */
   maxPollFailures?: number;
+  /**
+   * Grace period (s) an agent node waits for an online provider of its skill before failing with the
+   * non-retryable NO_AGENT error (NEXUS_AGENT_WAIT_SEC, default 60). The node timeout still applies.
+   */
+  agentWaitSec?: number;
 }
 
 export interface EngineDeps {
@@ -73,6 +78,7 @@ export interface StartRunInput {
 const isTerminal = (s: NodeStatus) => TERMINAL_NODE_STATUSES.includes(s);
 const FAILED_LIKE: NodeStatus[] = ['failed', 'upstream_failed', 'blocked', 'cancelled'];
 const VALID_OUTCOMES = ['resolved', 'unresolved', 'exhausted', 'error'];
+const INTERRUPTED = 'Interrumpido por reinicio de NEXUS core';
 
 export class Engine {
   private runs = new Map<string, RunRt>();
@@ -80,7 +86,10 @@ export class Engine {
   private pollMs: number;
   private gatePollMs: number;
   private agentWaitMs: number;
+  private agentGraceMs: number;
   private maxPollFailures: number;
+  /** In-flight A2A tasks/cancel calls (awaited, capped, on shutdown). */
+  private pendingCancels = new Set<Promise<unknown>>();
 
   constructor(
     private d: EngineDeps,
@@ -89,7 +98,29 @@ export class Engine {
     this.pollMs = opts.pollIntervalMs ?? 1000;
     this.gatePollMs = opts.gatePollMs ?? 3000;
     this.agentWaitMs = opts.agentWaitPollMs ?? 1000;
+    this.agentGraceMs = Math.max(0, opts.agentWaitSec ?? 60) * 1000;
     this.maxPollFailures = opts.maxPollFailures ?? 15;
+  }
+
+  /** Fire-and-forget tasks/cancel, tracked so shutdown can wait for it. */
+  private cancelRemote(url: string, token: string, a2aTaskId: string) {
+    const p = this.d.a2a.cancelTask(url, token, a2aTaskId).catch(() => null);
+    this.pendingCancels.add(p);
+    void p.finally(() => this.pendingCancels.delete(p));
+  }
+
+  /** Waits for in-flight tasks/cancel calls, at most `capMs`. Resolves true when all settled in time. */
+  async drainCancels(capMs = 2000): Promise<boolean> {
+    if (this.pendingCancels.size === 0) return true;
+    let timer: NodeJS.Timeout | undefined;
+    const capped = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), capMs);
+    });
+    try {
+      return await Promise.race([Promise.allSettled([...this.pendingCancels]).then(() => true), capped]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   onRunFinished(l: (run: RunSummary, rt: RunRt) => void): () => void {
@@ -122,10 +153,23 @@ export class Engine {
         const v = JSON.parse(n.view) as NodeRunView;
         if (isTerminal(v.status)) continue;
         v.status = 'cancelled';
-        v.error = 'Interrumpido por reinicio de NEXUS core';
+        v.error = INTERRUPTED;
         v.endedAt = now;
+        for (const h of v.history ?? []) {
+          if (isTerminal(h.status)) continue;
+          Object.assign(h, { status: 'cancelled', endedAt: now, error: INTERRUPTED });
+        }
         this.d.db.prepare('UPDATE node_states SET view = ?, updated_at = ? WHERE run_id = ? AND node_id = ?').run(JSON.stringify(v), now, r.id, n.node_id);
       }
+      // attempts still "running" (same status as their node: cancelled by the restart)
+      this.d.db
+        .prepare(`UPDATE node_tasks SET status = 'cancelled', error = ?, ended_at = ? WHERE run_id = ? AND status IN ('pending','ready','running','waiting')`)
+        .run(INTERRUPTED, now, r.id);
+      // messages that will never be delivered (queued) or answered (delivered)
+      const msgs = this.d.db
+        .prepare(`SELECT id, status FROM messages WHERE run_id = ? AND status IN ('queued','delivered')`)
+        .all(r.id) as Array<{ id: string; status: string }>;
+      for (const m of msgs) this.d.bus.setStatus(m.id, m.status === 'queued' ? 'expired' : 'failed', { error: INTERRUPTED });
       this.d.events.emit('run.updated', r.root_run_id, { run: summary });
       this.d.events.emit('log', r.root_run_id, { level: 'warn', source: 'engine', message: `Run ${r.id} interrupted by a core restart` });
     }
@@ -523,12 +567,21 @@ export class Engine {
     // 1. resolve an online agent by skill (optionally pinned)
     let agent = registry.resolve(def.skill, def.agent);
     if (!agent) {
+      const noAgent = `Sin agente disponible para ${def.skill}`;
       n.status = 'waiting';
-      n.progress = `Sin agente disponible para ${def.skill}`;
+      n.progress = noAgent;
       this.persistNode(run, n);
       this.progressEvent(run, n, n.progress);
+      // Wait a grace period for a provider to (re)appear, then fail fast and non-retryably instead of
+      // holding the run until the node timeout.
+      const giveUpAt = Date.now() + this.agentGraceMs;
       while (!agent) {
-        await sleep(this.agentWaitMs, a.signal);
+        const remaining = giveUpAt - Date.now();
+        if (remaining <= 0) {
+          this.log(run, 'warn', `Node ${n.displayId}: no online agent provides ${def.skill} after ${this.agentGraceMs / 1000}s`, n.displayId);
+          return { kind: 'error', error: { code: 'NO_AGENT', message: noAgent, retryable: false } };
+        }
+        await sleep(Math.min(this.agentWaitMs, remaining), a.signal);
         if (a.signal.aborted || this.stale(run, n, gen)) return a.timedOut();
         agent = registry.resolve(def.skill, def.agent);
       }
@@ -609,7 +662,7 @@ export class Engine {
       return { kind: 'error', error: { code: err.code, message: err.message, retryable: err.retryable } };
     }
     if (this.stale(run, n, gen)) {
-      void this.d.a2a.cancelTask(agent.card.url, token, task.id);
+      this.cancelRemote(agent.card.url, token, task.id);
       return { kind: 'stale' };
     }
     bus.setStatus(env.id, 'delivered');
@@ -674,7 +727,7 @@ export class Engine {
     if (outcome.kind === 'pending') {
       // aborted: loop reset / cancel (stale) or timeout
       if (this.stale(run, n, gen)) return { kind: 'stale' };
-      void this.d.a2a.cancelTask(agent.card.url, token, task.id);
+      this.cancelRemote(agent.card.url, token, task.id);
       endTask('cancelled', `Tiempo agotado en ${def.skill}`);
       this.log(run, 'warn', `Node ${n.displayId} timed out; tasks/cancel sent to ${agent.id}`, n.displayId);
       return a.timedOut();
@@ -717,21 +770,28 @@ export class Engine {
       status: 'acknowledged',
       inReplyTo: env.id,
     });
+    // Outbound messages need the same effective permission as POST /api/bus/send: without bus:send they are
+    // recorded as failed (visible in the bus, never delivered).
+    const canSend = registry.hasPermission(agent.id, 'bus:send');
     for (const m of result.messages) {
+      const to = bus.resolveAddress(m.to);
+      const denied = canSend ? null : `PERMISSION_DENIED: ${agent.id} lacks bus:send`;
       this.message(run, [n], {
         taskId: a.taskId,
         nodeId: n.displayId,
         iteration: n.iteration,
         from: agent.id,
-        to: bus.resolveAddress(m.to),
+        to,
         type: m.type,
         summary: m.summary,
         data: m.data,
         artifacts: m.artifacts,
-        status: 'queued',
+        status: denied ? 'failed' : 'queued',
+        error: denied,
         inReplyTo: m.inReplyTo ?? null,
         source: { runId: run.id, nodeId: n.id },
       });
+      if (denied) this.log(run, 'warn', `Dropped ${m.type} message ${agent.id} → ${to}: ${denied}`, n.displayId);
     }
     endTask('completed', result.summary);
     return { kind: 'ok', output: result.output, summary: result.summary };
@@ -1013,7 +1073,7 @@ export class Engine {
     n.ctrl = null;
     if (n.remote && (n.status === 'running' || n.status === 'waiting')) {
       const r = n.remote;
-      void this.d.a2a.cancelTask(r.url, r.token, r.a2aTaskId);
+      this.cancelRemote(r.url, r.token, r.a2aTaskId);
       this.d.registry.taskEnded(r.agentId, r.taskId, 'cancelled', reason);
     }
     n.remote = null;

@@ -1,6 +1,8 @@
 /**
  * NEXUS core bootstrap. Env (scripts/dev.mjs): NEXUS_PORT, NEXUS_URL, NEXUS_DATA_DIR, NEXUS_ROOT,
  * NEXUS_MASTER_SECRET, NEXUS_INGEST_TOKEN, GITHUB_TOKEN, DEMO_REPO, DEMO_APP_URL (+ optional NEXUS_HOST).
+ * Optional hardening knobs: NEXUS_PUBLIC_API=1 (disable the tunnel guard), NEXUS_ALLOWED_REPOS (ingest allow-list,
+ * default DEMO_REPO), NEXUS_ALLOW_REMOTE_AGENTS=1, NEXUS_AGENT_WAIT_SEC (default 60).
  */
 import fs from 'node:fs';
 import path from 'node:path';

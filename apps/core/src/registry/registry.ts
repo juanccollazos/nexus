@@ -17,6 +17,7 @@ import type { EventStore } from '../events.ts';
 import type { Authenticator, AgentPrincipal } from '../auth.ts';
 import { computePermissions, narrowScope, policyFor, type Policies } from './policies.ts';
 import { HttpError, errorMessage, parseJson } from '../util.ts';
+import { isLoopbackUrl } from '../api/guard.ts';
 
 export interface RegistryOptions {
   fetch?: typeof fetch;
@@ -24,6 +25,10 @@ export interface RegistryOptions {
   sweepIntervalMs?: number;
   /** Min interval between agent.updated events caused only by heartbeats. */
   heartbeatEventMs?: number;
+  /** At most one agent.updated event per agent per window (coalesced, latest state wins). Default 500 ms. */
+  agentEventThrottleMs?: number;
+  /** Accept agent URLs that are not loopback (NEXUS_ALLOW_REMOTE_AGENTS=1). Default false. */
+  allowRemoteAgents?: boolean;
 }
 
 type StatsDelta = Partial<AgentView['stats']>;
@@ -32,6 +37,9 @@ export class Registry {
   private agents = new Map<string, AgentView>();
   private activeTasks = new Map<string, Map<string, AgentCurrentTask>>();
   private lastHeartbeatEvent = new Map<string, number>();
+  private lastAgentEvent = new Map<string, number>();
+  private pendingAgentEvent = new Map<string, NodeJS.Timeout>();
+  private stopped = false;
   private sweeper: NodeJS.Timeout | null = null;
   private listeners = new Set<(a: AgentView) => void>();
   private fetchImpl: typeof fetch;
@@ -61,13 +69,21 @@ export class Registry {
   }
 
   start() {
+    this.stopped = false;
     if (this.sweeper) return;
     this.sweeper = setInterval(() => this.sweep(), this.opts.sweepIntervalMs ?? 5000);
     this.sweeper.unref();
   }
+  /** Stops the sweeper and flushes coalesced agent.updated events (later changes are emitted immediately). */
   stop() {
     if (this.sweeper) clearInterval(this.sweeper);
     this.sweeper = null;
+    this.stopped = true;
+    for (const [id, timer] of this.pendingAgentEvent) {
+      clearTimeout(timer);
+      this.pendingAgentEvent.delete(id);
+      this.emitAgent(id);
+    }
   }
 
   /** Called on every agent change (engine uses it to wake nodes waiting for an agent). */
@@ -110,6 +126,10 @@ export class Registry {
 
   async register(url: string, bearer: string): Promise<AgentView> {
     const base = url.replace(/\/+$/, '');
+    // Checked before fetching anything: an unauthenticated caller must not make core request arbitrary hosts.
+    if (!this.opts.allowRemoteAgents && !isLoopbackUrl(base)) {
+      throw new HttpError(403, 'FORBIDDEN', `Agent URL ${base} is not loopback (set NEXUS_ALLOW_REMOTE_AGENTS=1 to allow remote agents)`);
+    }
     let cardJson: unknown;
     try {
       const res = await this.fetchImpl(`${base}/.well-known/agent-card.json`, { signal: AbortSignal.timeout(5000) });
@@ -121,6 +141,10 @@ export class Registry {
     const parsed = AgentCardSchema.safeParse(cardJson);
     if (!parsed.success) throw new HttpError(400, 'VALIDATION', 'Invalid agent card', parsed.error.issues);
     const card = parsed.data;
+    // Dispatches (carrying the agent token) go to card.url: it must be loopback too.
+    if (!this.opts.allowRemoteAgents && !isLoopbackUrl(card.url)) {
+      throw new HttpError(403, 'FORBIDDEN', `Agent card url ${card.url} is not loopback (set NEXUS_ALLOW_REMOTE_AGENTS=1 to allow remote agents)`);
+    }
     let profile;
     try {
       profile = getNexusProfile(card);
@@ -283,7 +307,35 @@ export class Registry {
 
   private save(a: AgentView, url?: string) {
     this.persist(a, url);
-    this.events.emit('agent.updated', null, { agent: a });
+    this.emitThrottled(a.id);
     for (const l of this.listeners) l(a);
+  }
+
+  /** agent.updated at most once per agent per window; a burst is coalesced into one trailing event (latest state). */
+  private emitThrottled(id: string) {
+    if (this.pendingAgentEvent.has(id)) return; // the pending timer will emit the latest state
+    const windowMs = this.opts.agentEventThrottleMs ?? 500;
+    const wait = (this.lastAgentEvent.get(id) ?? Number.NEGATIVE_INFINITY) + windowMs - Date.now();
+    if (wait <= 0 || this.stopped) {
+      this.emitAgent(id);
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.pendingAgentEvent.delete(id);
+      this.emitAgent(id);
+    }, wait);
+    timer.unref();
+    this.pendingAgentEvent.set(id, timer);
+  }
+
+  private emitAgent(id: string) {
+    const a = this.agents.get(id);
+    if (!a) return;
+    this.lastAgentEvent.set(id, Date.now());
+    try {
+      this.events.emit('agent.updated', null, { agent: a });
+    } catch {
+      /* DB closed during shutdown: the agent row is persisted anyway */
+    }
   }
 }

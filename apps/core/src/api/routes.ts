@@ -211,8 +211,9 @@ export function registerRoutes(app: FastifyInstance, nx: Nexus) {
   });
 
   // ---- incidents ------------------------------------------------------------------------------
-  app.post('/api/incidents', async (req, reply) => {
-    incidents.checkToken(req.headers['x-nexus-ingest-token']);
+  // Token checked before the body is parsed: unauthenticated callers (public tunnel) get 401 cheaply.
+  const ingestAuth = async (req: FastifyRequest) => incidents.checkToken(req.headers['x-nexus-ingest-token']);
+  app.post('/api/incidents', { onRequest: ingestAuth }, async (req, reply) => {
     const res = await incidents.ingest(req.body);
     reply.code(res.deduplicated ? 200 : 201);
     return res;
@@ -356,17 +357,35 @@ export function registerRoutes(app: FastifyInstance, nx: Nexus) {
     const scenario = loadDemoScenarios(config.rootDir).find((s) => s.id === scenarioId);
     if (!scenario) throw new HttpError(404, 'NOT_FOUND', `Scenario ${scenarioId} not found`);
     if (!config.demoAppUrl) throw new HttpError(400, 'NOT_CONFIGURED', 'DEMO_APP_URL is not configured');
+    let res;
     try {
-      const res = await triggerDemoScenario(scenario, config.demoAppUrl, nx.fetch);
-      events.emit('log', null, {
-        level: 'info',
-        source: 'demo',
-        message: `Demo ${scenarioId}: ${scenario.request.method} ${res.url} → HTTP ${res.status}`,
-      });
-      return res;
+      res = await triggerDemoScenario(scenario, config.demoAppUrl, nx.fetch);
     } catch (e) {
       throw new HttpError(502, 'DEMO_APP_UNREACHABLE', errorMessage(e));
     }
+    events.emit('log', null, {
+      level: 'info',
+      source: 'demo',
+      message: `Demo ${scenarioId}: ${scenario.request.method} ${res.url} → HTTP ${res.status}`,
+    });
+    // The app could not reach NEXUS (tunnel down / env not set): relay its report ourselves.
+    // Idempotent by report id, so a late delivery from the app is deduplicated.
+    const body = res.body as { reported?: unknown; report?: unknown; reportError?: unknown } | null;
+    if (body && typeof body === 'object' && body.reported === false && body.report && typeof body.report === 'object') {
+      try {
+        const ingest = await incidents.ingest(body.report);
+        events.emit('log', null, {
+          level: 'warn',
+          source: 'demo',
+          message: `Demo ${scenarioId}: the app could not report the incident (${String(body.reportError ?? 'reported=false')}); relayed by core → ${ingest.incidentId}`,
+        });
+        return { ...res, relayed: true, ingest };
+      } catch (e) {
+        events.emit('log', null, { level: 'warn', source: 'demo', message: `Demo ${scenarioId}: relaying the app's report failed: ${errorMessage(e)}` });
+        return { ...res, relayed: false, relayError: errorMessage(e) };
+      }
+    }
+    return res;
   });
 
   // ---- misc read helpers ----------------------------------------------------------------------

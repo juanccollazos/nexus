@@ -2,11 +2,29 @@
  * `deploy.verify` connector: waits until production serves the expected commit (`GET /api/version`), then replays
  * the incident request — it must no longer fail (status < 500).
  */
-import { ConnectorError, type Connector } from './types.ts';
-import { DEFAULT_REPLAY_TIMEOUT_MS, normalizeReplayRequest, replayRequest } from './http-replay.ts';
+import { ConnectorError, type Connector, type ConnectorContext } from './types.ts';
+import {
+  DEFAULT_REPLAY_TIMEOUT_MS,
+  normalizeReplayRequest,
+  replayRequest,
+  type ReplayRequestSpec,
+  type ReplayResponse,
+} from './http-replay.ts';
 
 const DEFAULT_POLL_MS = 5000;
 const MIN_PREFIX = 7;
+/** Extra replay attempts when the result is transient (network error or 502/503/504). */
+export const REPLAY_RETRIES = 3;
+const DEFAULT_REPLAY_RETRY_MS = 3000;
+
+const isTransientReplay = (status: number) => status === 0 || status === 502 || status === 503 || status === 504;
+
+async function replayOnce(ctx: ConnectorContext, baseUrl: string, request: ReplayRequestSpec, timeoutMs: number): Promise<ReplayResponse> {
+  ctx.config?.replayLedger?.record(request);
+  const res = await replayRequest({ baseUrl, request, fetchImpl: ctx.fetch, timeoutMs, signal: ctx.signal });
+  if (ctx.signal.aborted) throw abortedError();
+  return res;
+}
 
 /** True when both SHAs denote the same commit (equal, or one is a ≥7-char prefix of the other). */
 export function shaMatches(deployed: string | null | undefined, expected: string | null | undefined): boolean {
@@ -100,8 +118,18 @@ export const deployVerify: Connector = async (input, ctx) => {
     };
   }
 
-  const res = await replayRequest({ baseUrl, request, fetchImpl: ctx.fetch, timeoutMs, signal: ctx.signal });
-  if (ctx.signal.aborted) throw abortedError();
+  // Transient failures (network / 502-504 while the new deployment warms up) are retried before deciding.
+  const retryMs = Math.max(1, ctx.config?.replayRetryMs ?? DEFAULT_REPLAY_RETRY_MS);
+  let res = await replayOnce(ctx, baseUrl, request, timeoutMs);
+  for (let retry = 1; retry <= REPLAY_RETRIES && isTransientReplay(res.status); retry++) {
+    ctx.progress(
+      `Replay transitorio (${res.status === 0 ? (res.error ?? 'sin respuesta') : `HTTP ${res.status}`}); ` +
+        `reintento ${retry}/${REPLAY_RETRIES} en ${Math.round(retryMs / 100) / 10} s`,
+    );
+    ctx.log('warn', `deploy.verify: transient replay result ${res.status}${res.error ? ` (${res.error})` : ''}; retry ${retry}/${REPLAY_RETRIES}`);
+    await sleep(retryMs, ctx.signal);
+    res = await replayOnce(ctx, baseUrl, request, timeoutMs);
+  }
   const replay = { status: res.status, ok: res.status > 0 && res.status < 500, bodyExcerpt: res.bodyExcerpt };
 
   if (res.status === 0) {

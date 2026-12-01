@@ -140,6 +140,8 @@ export const httpReplay: Connector = async (input, ctx) => {
   }
 
   ctx.progress?.(`Reproduciendo ${request.method} ${request.path} contra ${baseUrl}`);
+  // The app will report this request again if it still fails: let ingest recognize the echo.
+  ctx.config?.replayLedger?.record(request);
   const res = await replayRequest({
     baseUrl,
     request,

@@ -20,6 +20,8 @@ import { IncidentService } from './incidents/incidents.ts';
 import { RunViews } from './api/views.ts';
 import { registerRoutes } from './api/routes.ts';
 import { registerStream, type StreamOptions } from './api/stream.ts';
+import { registerTunnelGuard } from './api/guard.ts';
+import { ReplayLedger } from './connectors/replay-ledger.ts';
 import { HttpError, redact } from './util.ts';
 
 export interface NexusConfig {
@@ -35,7 +37,33 @@ export interface NexusConfig {
   workflowsDir?: string;
   /** Extra browser origins allowed by CORS (NEXUS_CORS_ORIGINS). */
   corsOrigins?: string[];
+  /** Disable the tunnel guard: every endpoint reachable through public hosts (env NEXUS_PUBLIC_API=1). */
+  publicApi?: boolean;
+  /** Repos accepted by incident ingest (env NEXUS_ALLOWED_REPOS, comma-separated; default [demoRepo]). */
+  allowedRepos?: string[];
+  /** Accept agents registering from non-loopback URLs (env NEXUS_ALLOW_REMOTE_AGENTS=1). */
+  allowRemoteAgents?: boolean;
+  /** Grace period (s) agent nodes wait for a provider before NO_AGENT (env NEXUS_AGENT_WAIT_SEC, default 60). */
+  agentWaitSec?: number;
 }
+
+const envFlag = (name: string) => process.env[name] === '1' || process.env[name]?.toLowerCase() === 'true';
+function envList(name: string): string[] | undefined {
+  const list = (process.env[name] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.length ? list : undefined;
+}
+function envNumber(name: string): number | undefined {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/** Global events (logs, agent.updated) are pruned on boot after this age. */
+const GLOBAL_EVENTS_MAX_AGE_MS = 24 * 3600 * 1000;
 
 export interface CreateNexusOptions {
   brain: BrainService;
@@ -96,9 +124,14 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
   const fetchImpl = opts.fetch ?? fetch;
   const db = openDb(config.dbFile ?? path.join(config.dataDir, 'nexus.db'));
   const events = new EventStore(db);
+  events.pruneGlobal(GLOBAL_EVENTS_MAX_AGE_MS);
   const auth = new Authenticator(config.masterSecret);
   const policies = opts.policies ?? loadPolicies(config.rootDir);
-  const registry = new Registry(db, events, auth, policies, { fetch: fetchImpl, ...opts.registry });
+  const registry = new Registry(db, events, auth, policies, {
+    fetch: fetchImpl,
+    allowRemoteAgents: config.allowRemoteAgents ?? envFlag('NEXUS_ALLOW_REMOTE_AGENTS'),
+    ...opts.registry,
+  });
   const bus = new Bus(db, events, registry);
   const workflows = new WorkflowStore(db);
   const load = workflows.loadDir(config.workflowsDir ?? path.join(config.rootDir, 'workflows'));
@@ -112,6 +145,7 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
   const approvals = new ApprovalService(db, events, rootOf);
   const mergeGate = new MergeGate(db, events, registry, approvals);
   const gates = new GateRegistry().register('merge.authorize', mergeGate.authorize);
+  const replayLedger = new ReplayLedger();
 
   const engine = new Engine(
     {
@@ -126,15 +160,18 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
       auth,
       a2a: new A2AClient(fetchImpl),
       nexusUrl: config.nexusUrl,
-      connectorConfig: { demoRepo: config.demoRepo, ...opts.connectorConfig },
+      connectorConfig: { demoRepo: config.demoRepo, replayLedger, ...opts.connectorConfig },
       fetch: fetchImpl,
     },
-    opts.engine,
+    { agentWaitSec: config.agentWaitSec ?? envNumber('NEXUS_AGENT_WAIT_SEC'), ...opts.engine },
   );
   engine.recoverInterrupted();
   const incidents = new IncidentService(db, events, engine, workflows, settings, opts.brain, {
     ingestToken: config.ingestToken,
     demoRepo: config.demoRepo,
+    allowedRepos: config.allowedRepos ?? envList('NEXUS_ALLOWED_REPOS') ?? (config.demoRepo ? [config.demoRepo] : []),
+    registry,
+    replayLedger: opts.connectorConfig?.replayLedger ?? replayLedger,
   });
   const views = new RunViews(db, bus, workflows, registry, approvals, opts.brain);
   const unsubscribeBrain = opts.brain.onChangeSet((cs) => {
@@ -143,6 +180,8 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
 
   // forceCloseConnections: open SSE streams must not block shutdown.
   const app = Fastify({ logger: opts.logger ?? false, bodyLimit: 8 * 1024 * 1024, forceCloseConnections: true });
+  // First hook (before CORS): requests arriving through the public tunnel only reach ingest + health.
+  if (!(config.publicApi ?? envFlag('NEXUS_PUBLIC_API'))) registerTunnelGuard(app);
   await app.register(cors, {
     origin: corsOrigins(config),
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -188,9 +227,11 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
       return app.listen({ port, host });
     },
     async close() {
-      registry.stop();
       unsubscribeBrain();
       for (const id of engine.activeRunIds()) engine.cancelRun(id, 'NEXUS core shutting down');
+      // let agents hear about the cancellation (each call has its own timeout; never block shutdown > 2 s)
+      await engine.drainCancels(2000);
+      registry.stop();
       await app.close();
       db.close();
     },

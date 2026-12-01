@@ -8,6 +8,9 @@ import type { EventStore } from '../events.ts';
 import type { Engine } from '../engine/engine.ts';
 import type { WorkflowStore } from '../workflows/store.ts';
 import type { SettingsStore } from '../settings.ts';
+import type { CompiledWorkflow } from '../workflows/compiler.ts';
+import type { Registry } from '../registry/registry.ts';
+import type { ReplayLedger } from '../connectors/replay-ledger.ts';
 import { safeEqual } from '../auth.ts';
 import { analyzeReport, incidentTitle } from '../connectors/index.ts';
 import { evaluateCondition } from '../engine/templates.ts';
@@ -15,7 +18,20 @@ import { HttpError, errorMessage, parseJson } from '../util.ts';
 
 export const INCIDENT_EVENT = 'incident.created';
 
+export interface IncidentServiceOptions {
+  ingestToken: string;
+  demoRepo?: string;
+  /** Repos ("owner/name", case-insensitive) accepted in `source.repo`. Empty ⇒ no restriction. */
+  allowedRepos?: string[];
+  /** Used to pick a workflow version whose agents are online. */
+  registry?: Pick<Registry, 'resolve'>;
+  /** Requests replayed by NEXUS: their echo reports do not count as new occurrences. */
+  replayLedger?: ReplayLedger;
+}
+
 export class IncidentService {
+  private allowedRepos: Set<string>;
+
   constructor(
     private db: Db,
     private events: EventStore,
@@ -23,8 +39,9 @@ export class IncidentService {
     private workflows: WorkflowStore,
     private settings: SettingsStore,
     private brain: BrainService,
-    private opts: { ingestToken: string; demoRepo?: string },
+    private opts: IncidentServiceOptions,
   ) {
+    this.allowedRepos = new Set((opts.allowedRepos ?? []).map((r) => r.trim().toLowerCase()).filter(Boolean));
     engine.onRunFinished((run) => this.onRunFinished(run));
     // Runs interrupted by a core restart were marked failed by the engine: close their incidents too.
     for (const v of this.list(1000)) {
@@ -74,6 +91,10 @@ export class IncidentService {
     const parsed = IncidentReportSchema.safeParse(body);
     if (!parsed.success) throw new HttpError(400, 'VALIDATION', 'Invalid incident report', parsed.error.issues);
     const report = parsed.data;
+    const repo = report.source.repo?.trim();
+    if (repo && this.allowedRepos.size && !this.allowedRepos.has(repo.toLowerCase())) {
+      throw new HttpError(400, 'REPO_NOT_ALLOWED', `Repository "${repo}" is not monitored by NEXUS (allowed: ${[...this.allowedRepos].join(', ')})`);
+    }
 
     if (report.id) {
       const existing = this.db.prepare('SELECT view FROM incidents WHERE client_id = ?').get(report.id) as { view: string } | undefined;
@@ -95,6 +116,15 @@ export class IncidentService {
     for (const row of sameSig) {
       const v = parseJson<IncidentView>(row.view, null as never);
       if (this.runActive(v.runId)) {
+        if (this.opts.replayLedger?.consume(report.request)) {
+          // NEXUS replayed this request itself (reproduce / verify): the app's new report is an echo.
+          this.events.emit('log', v.runId, {
+            level: 'debug',
+            source: 'ingest',
+            message: `Eco de replay: ${report.request?.method ?? ''} ${report.request?.path ?? ''} reportado de nuevo por la app; no cuenta como nueva ocurrencia de ${v.id}`,
+          });
+          return { incidentId: v.id, runId: v.runId, deduplicated: true };
+        }
         v.occurrences += 1;
         v.updatedAt = new Date().toISOString();
         this.save(v);
@@ -130,7 +160,10 @@ export class IncidentService {
     return { incidentId: view.id, runId, deduplicated: false };
   }
 
-  /** Starts the latest version (or pinned `settings.triggerVersions[id]`) of every workflow triggered by incidents. */
+  /**
+   * Starts, for every workflow triggered by incidents, the pinned `settings.triggerVersions[id]` or else the
+   * highest version whose agents (subworkflows included) are all online.
+   */
   private async autoTrigger(incident: IncidentView): Promise<string | null> {
     const settings = this.settings.get();
     if (!settings.autoTrigger) return null;
@@ -138,7 +171,9 @@ export class IncidentService {
     const chaos = settings.chaosNextIncident;
     for (const latest of this.workflows.latest()) {
       const pinned = settings.triggerVersions?.[latest.def.id];
-      const wf = (pinned && this.workflows.get(latest.def.id, pinned)) || latest;
+      const pinnedWf = pinned ? this.workflows.get(latest.def.id, pinned) : undefined;
+      const pick = pinnedWf ? { wf: pinnedWf, note: null } : this.pickVersion(latest);
+      const wf = pick.wf;
       if (wf.def.trigger?.event !== INCIDENT_EVENT) continue;
       if (wf.def.trigger.filter) {
         try {
@@ -158,10 +193,61 @@ export class IncidentService {
         trigger: { kind: 'event', event: INCIDENT_EVENT, incidentId: incident.id },
         incidentId: incident.id,
       });
+      if (pick.note) this.events.emit('log', run.rootId, { level: 'warn', source: 'ingest', message: pick.note });
       first ??= run.id;
     }
     if (first && chaos) this.settings.update({ chaosNextIncident: false });
     return first;
+  }
+
+  /** Distinct skills (pinned agent noted) of agent nodes of `wf` and, recursively, of its subworkflows. */
+  private requiredSkills(wf: CompiledWorkflow, seen = new Set<string>()): Array<{ skill: string; agent: string | null }> {
+    const key = `${wf.def.id}@${wf.def.version}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const out: Array<{ skill: string; agent: string | null }> = [];
+    for (const n of wf.nodes.values()) {
+      if (n.kind === 'agent') out.push({ skill: n.skill, agent: n.agent ?? null });
+      else if (n.kind === 'subworkflow') {
+        const sub = this.workflows.get(n.workflow, n.version);
+        if (sub) out.push(...this.requiredSkills(sub, seen));
+      }
+    }
+    return out;
+  }
+
+  /** Skills of `wf` without an online provider right now. */
+  private missingSkills(wf: CompiledWorkflow): string[] {
+    const registry = this.opts.registry;
+    if (!registry) return [];
+    const missing = this.requiredSkills(wf)
+      .filter((r) => !registry.resolve(r.skill, r.agent))
+      .map((r) => (r.agent ? `${r.skill} (${r.agent})` : r.skill));
+    return [...new Set(missing)];
+  }
+
+  /**
+   * Highest incident-triggered version whose required skills all have an online agent. Falls back to the
+   * latest when none qualifies (its nodes then wait for agents). `note` explains a non-latest choice.
+   */
+  private pickVersion(latest: CompiledWorkflow): { wf: CompiledWorkflow; note: string | null } {
+    if (latest.def.trigger?.event !== INCIDENT_EVENT) return { wf: latest, note: null };
+    const missingLatest = this.missingSkills(latest);
+    if (!missingLatest.length) return { wf: latest, note: null };
+    const id = latest.def.id;
+    for (const v of this.workflows.versions(id)) {
+      if (v >= latest.def.version) continue;
+      const wf = this.workflows.get(id, v);
+      if (!wf || wf.def.trigger?.event !== INCIDENT_EVENT || this.missingSkills(wf).length) continue;
+      return {
+        wf,
+        note: `${id}@${latest.def.version} needs ${missingLatest.join(', ')} but no online agent provides it: started ${id}@${v} instead`,
+      };
+    }
+    return {
+      wf: latest,
+      note: `No version of ${id} has all its agents online (missing: ${missingLatest.join(', ')}); started ${id}@${latest.def.version}, its nodes will wait for agents`,
+    };
   }
 
   private onRunFinished(run: RunSummary) {

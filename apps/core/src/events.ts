@@ -54,6 +54,13 @@ export class EventStore {
     );
   }
 
+  /** Deletes global events (run_id NULL: logs, agent.updated…) older than `maxAgeMs`. Returns the count. */
+  pruneGlobal(maxAgeMs: number, now = Date.now()): number {
+    const cutoff = new Date(now - maxAgeMs).toISOString();
+    const r = this.db.prepare('DELETE FROM events WHERE run_id IS NULL AND ts < ?').run(cutoff);
+    return Number(r.changes);
+  }
+
   lastSeq(): number {
     const r = this.db.prepare('SELECT MAX(seq) AS s FROM events').get() as { s: number | null };
     return Number(r.s ?? 0);

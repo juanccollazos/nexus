@@ -96,6 +96,11 @@ export class WorkflowStore {
     return [...this.byId.keys()].sort();
   }
 
+  /** Versions of a workflow id, highest first. */
+  versions(id: string): number[] {
+    return [...(this.byId.get(id)?.keys() ?? [])].sort((a, b) => b - a);
+  }
+
   /** Latest version of each workflow id. */
   latest(): CompiledWorkflow[] {
     return this.ids().map((id) => this.get(id)!);

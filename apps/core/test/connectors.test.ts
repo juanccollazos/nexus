@@ -15,6 +15,8 @@ import {
   scopeCheck,
   shaMatches,
 } from '../src/connectors/index.ts';
+import { stripRequestSuffix } from '../src/connectors/similar-incidents.ts';
+import { ReplayLedger, replayFingerprint } from '../src/connectors/replay-ledger.ts';
 
 // ------------------------------------------------------------------ helpers
 
@@ -582,5 +584,160 @@ describe('deploy.verify', () => {
     expect(shaMatches('abc1234', EXPECTED)).toBe(true);
     expect(shaMatches(EXPECTED, 'abc12')).toBe(false);
     expect(shaMatches(null, EXPECTED)).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------ deploy.verify: transient replay retries
+
+describe('deploy.verify replay retries', () => {
+  const SHA = 'abc1234567890abcdef1234567890abcdef12345';
+  const replay = { method: 'POST', path: '/api/checkout', body: { couponCode: 'NOEXISTE' } };
+
+  /** App already serving SHA; /api/checkout answers statuses[i] (last one repeats). */
+  async function startApp(statuses: number[]) {
+    let checkoutCalls = 0;
+    const baseUrl = await startServer((req, res) => {
+      if (req.url?.startsWith('/api/version')) return sendJson(res, 200, { sha: SHA });
+      if (req.url === '/api/checkout') {
+        const status = statuses[Math.min(checkoutCalls, statuses.length - 1)]!;
+        checkoutCalls++;
+        return sendJson(res, status, { status });
+      }
+      sendJson(res, 404, {});
+    });
+    return { baseUrl, calls: () => checkoutCalls };
+  }
+  const ctxWithRetry = (overrides: Partial<ConnectorContext> = {}) =>
+    makeCtx({ config: { deployPollMs: 20, replayTimeoutMs: 2000, replayRetryMs: 15 }, ...overrides });
+
+  it('retries 502/503/504 and decides on the first definitive answer', async () => {
+    const app = await startApp([503, 502, 200]);
+    const { ctx, progress, logs } = ctxWithRetry();
+    const out = await deployVerify({ baseUrl: app.baseUrl, expectedSha: SHA, replay }, ctx);
+    expect(out).toMatchObject({ verified: true, replay: { status: 200, ok: true } });
+    expect(app.calls()).toBe(3);
+    expect(progress.filter((p) => p.includes('reintento'))).toHaveLength(2);
+    expect(logs.filter((l) => l.level === 'warn')).toHaveLength(2);
+  });
+
+  it('gives up after 3 retries (4 attempts): persistent 504 ⇒ FIX_NOT_EFFECTIVE (non-retryable)', async () => {
+    const app = await startApp([504]);
+    const { ctx } = ctxWithRetry();
+    const err = await deployVerify({ baseUrl: app.baseUrl, expectedSha: SHA, replay }, ctx).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ConnectorError);
+    expect((err as ConnectorError).code).toBe('FIX_NOT_EFFECTIVE');
+    expect(app.calls()).toBe(4);
+  });
+
+  it('does not retry a plain 500 (the fix is not effective)', async () => {
+    const app = await startApp([500, 200]);
+    const { ctx } = ctxWithRetry();
+    const err = await deployVerify({ baseUrl: app.baseUrl, expectedSha: SHA, replay }, ctx).catch((e: unknown) => e);
+    expect((err as ConnectorError).code).toBe('FIX_NOT_EFFECTIVE');
+    expect(app.calls()).toBe(1);
+  });
+
+  it('retries network errors (status 0) and records each replay in the ledger', async () => {
+    const app = await startApp([200]);
+    let failures = 2;
+    const flakyFetch: typeof fetch = async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith('/api/checkout') && failures-- > 0) throw new TypeError('fetch failed');
+      return fetch(input, init);
+    };
+    const ledger = new ReplayLedger();
+    const { ctx } = ctxWithRetry({ fetch: flakyFetch });
+    ctx.config.replayLedger = ledger;
+    const out = await deployVerify({ baseUrl: app.baseUrl, expectedSha: SHA, replay }, ctx);
+    expect(out).toMatchObject({ verified: true, replay: { status: 200 } });
+    expect(app.calls()).toBe(1);
+    expect(ledger.size()).toBe(3);
+  });
+});
+
+// ------------------------------------------------------------------ brain.similar_incidents: recurrence threshold
+
+describe('brain.similar_incidents recurrence threshold (B1/B2/B3)', () => {
+  const B1 = "TypeError: Cannot read properties of undefined (reading 'percent') — POST /api/checkout";
+  const B2 = 'RangeError: Invalid total: NaN — POST /api/checkout';
+  const B3 = "TypeError: Cannot read properties of undefined (reading 'symbol') — POST /api/checkout";
+
+  function brainWith(score: number, reason: string) {
+    const { ctx, brain } = makeCtx();
+    const b1 = brain.addNode('Incident', 'incident:inc_b1', B1);
+    brain.similar = [{ node: b1, score, reason, solutions: [], patterns: [] }];
+    const queries: Array<{ text?: string }> = [];
+    const orig = brain.findSimilarIncidents.bind(brain);
+    brain.findSimilarIncidents = async (q) => {
+      queries.push(q);
+      return orig(q);
+    };
+    return { ctx, queries };
+  }
+
+  it('strips the trailing " — METHOD /path" shared by every checkout incident', () => {
+    expect(stripRequestSuffix(B1)).toBe("TypeError: Cannot read properties of undefined (reading 'percent')");
+    expect(stripRequestSuffix('RangeError: x… — GET /api/version?x=1')).toBe('RangeError: x…');
+    expect(stripRequestSuffix('Error: plain')).toBe('Error: plain');
+    expect(stripRequestSuffix(' — POST /api/checkout')).toBe('— POST /api/checkout');
+  });
+
+  it('B2 vs B1 (same component pricing, 0.6) ⇒ recurring; the query text has no request suffix', async () => {
+    const { ctx, queries } = brainWith(0.6, 'mismo componente');
+    const out = await brainSimilarIncidents({ signature: 'sig_b2', components: ['pricing'], text: B2, excludeKeys: ['incident:inc_b2'] }, ctx);
+    expect(out).toMatchObject({ count: 1, recurring: true, matches: [{ key: 'incident:inc_b1', score: 0.6 }] });
+    expect(queries[0]!.text).toBe('RangeError: Invalid total: NaN');
+  });
+
+  it('B3 (currency) text-only match at 0.178 ⇒ dropped, not recurring', async () => {
+    const { ctx } = brainWith(0.178, 'texto similar');
+    const out = await brainSimilarIncidents({ signature: 'sig_b3', components: ['currency'], text: B3, excludeKeys: [] }, ctx);
+    expect(out).toEqual({ matches: [], count: 0, recurring: false });
+  });
+
+  it('keeps weak matches ≥ 0.3 with their score but they do not make it recurring', async () => {
+    const { ctx } = brainWith(0.32, 'texto similar');
+    const out = await brainSimilarIncidents({ signature: 'sig_x', text: B3 }, ctx);
+    expect(out).toMatchObject({ count: 1, recurring: false, matches: [{ score: 0.32 }] });
+  });
+});
+
+// ------------------------------------------------------------------ replay ledger (echo of NEXUS' own replays)
+
+describe('ReplayLedger', () => {
+  it('fingerprints method + path + body (key order, string bodies and query strings do not matter)', () => {
+    const a = replayFingerprint({ method: 'post', path: '/api/checkout?x=1', body: { items: [{ sku: 'A', quantity: 1 }], couponCode: 'NOEXISTE' } });
+    const b = replayFingerprint({ method: 'POST', path: '/api/checkout', body: '{"couponCode":"NOEXISTE","items":[{"quantity":1,"sku":"A"}]}' });
+    expect(a).toBe(b);
+    expect(replayFingerprint({ method: 'POST', path: '/api/checkout', body: { couponCode: 'OTRO' } })).not.toBe(a);
+    expect(replayFingerprint({ method: 'GET', path: '/api/checkout' })).not.toBe(a);
+    expect(replayFingerprint({ method: 'POST', path: '' })).toBeNull();
+  });
+
+  it('each record is consumed once and expires after the TTL', () => {
+    let now = 1000;
+    const ledger = new ReplayLedger(60_000, () => now);
+    const req = { method: 'POST', path: '/api/checkout', body: { couponCode: 'NOEXISTE' } };
+    expect(ledger.consume(req)).toBe(false);
+    ledger.record(req);
+    ledger.record(req);
+    expect(ledger.consume(req)).toBe(true);
+    expect(ledger.consume(req)).toBe(true);
+    expect(ledger.consume(req)).toBe(false);
+    ledger.record(req);
+    now += 60_001;
+    expect(ledger.consume(req)).toBe(false);
+    expect(ledger.size()).toBe(0);
+  });
+
+  it('http.replay records what it replays', async () => {
+    const baseUrl = await startServer((_req, res) => sendJson(res, 500, { error: 'boom' }));
+    const ledger = new ReplayLedger();
+    const { ctx } = makeCtx();
+    ctx.config.replayLedger = ledger;
+    const request = { method: 'POST', path: '/api/checkout', body: { couponCode: 'NOEXISTE' } };
+    const out = await httpReplay({ baseUrl, request, expect: 'failure' }, ctx);
+    expect(out.reproduced).toBe(true);
+    expect(ledger.consume(request)).toBe(true);
   });
 });

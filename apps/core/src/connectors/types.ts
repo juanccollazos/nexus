@@ -3,6 +3,7 @@
  * it must never contain agent-specific logic. New connectors plug in via `ConnectorRegistry.register(uses, fn)`.
  */
 import type { BrainService } from '@nexus/contracts';
+import type { ReplayLedger } from './replay-ledger.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -29,6 +30,10 @@ export interface ConnectorConfig {
   deployPollMs?: number;
   /** Timeout for http.replay requests (default 15000 ms). */
   replayTimeoutMs?: number;
+  /** deploy.verify: pause between replay attempts on network errors / 502-504 (default 3000 ms). */
+  replayRetryMs?: number;
+  /** Requests replayed by NEXUS (shared with incident ingest to ignore the app's echo reports). */
+  replayLedger?: ReplayLedger;
 }
 
 export type Connector = (input: Record<string, unknown>, ctx: ConnectorContext) => Promise<Record<string, unknown>>;
