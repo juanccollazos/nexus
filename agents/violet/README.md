@@ -103,6 +103,8 @@ NEXUS_CLAUDE_BIN=claude-tarea NEXUS_LLM_MODEL=sonnet ./bin/violet
 | `NEXUS_LLM_MAX_CONCURRENCY` | `3` | procesos CLI simultáneos |
 | `CLAUDE_RESERVAS_AGENTE` / `CLAUDE_RESERVAS_ESPERA_MAX_MIN` | `nexus-violet` / `10` | cola de `claude-tarea` |
 | `GITHUB_API_URL` | `https://api.github.com` | API de GitHub (tests/GHE) |
+| `NEXUS_GIT_REMOTE_BASE` | `https://github.com` | respaldo anónimo con `git fetch refs/pull/<n>/head` + `git diff base...headSha` cuando la API responde 403/429 o falla |
+| `NEXUS_LLM_EFFORT` | (sin definir) | `low`/`medium`/`high` ⇒ `--effort <v>` en el CLI; sin definir ⇒ comportamiento actual |
 | `VIOLET_CARD_PATH` | `./agent-card.json` | ruta de la card |
 
 Prueba rápida a mano:

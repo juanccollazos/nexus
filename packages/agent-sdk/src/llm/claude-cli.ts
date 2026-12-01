@@ -27,6 +27,47 @@ export interface ClaudeCliOptions {
   env?: NodeJS.ProcessEnv;
   /** Extra claude flags appended at the end (tests / tuning). */
   extraArgs?: string[];
+  /** Reasoning effort passed as `--effort <v>` (low|medium|high). Default: NEXUS_LLM_EFFORT; unset ⇒ flag omitted. */
+  effort?: string | null;
+  /** Base environment for the child (default process.env); secrets are always stripped (see cliEnv). */
+  baseEnv?: NodeJS.ProcessEnv;
+}
+
+const EFFORTS = new Set(['low', 'medium', 'high']);
+/** Valid `--effort` value or null (unset/invalid ⇒ current behaviour, no flag). */
+export function effortFrom(v: string | null | undefined): string | null {
+  const e = (v ?? '').trim().toLowerCase();
+  return EFFORTS.has(e) ? e : null;
+}
+
+/** Credentials the LLM CLI never needs (the model must not be able to exfiltrate them via the environment). */
+const SECRET_ENV_KEYS = new Set([
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+  'GITHUB_PAT',
+  'NEXUS_AGENT_TOKEN',
+  'NEXUS_MASTER_SECRET',
+  'NEXUS_INGEST_TOKEN',
+  'VERCEL_TOKEN',
+  'NGROK_AUTHTOKEN',
+]);
+const SECRET_ENV_RE = /^(NEXUS_.*(TOKEN|SECRET)|(GITHUB|GH)_.*TOKEN)$/i;
+
+/**
+ * Environment for the CLI child: the base env minus NEXUS/GitHub credentials, plus the claude-tarea
+ * reservation variables. What claude-tarea needs (HOME, PATH, CLAUDE_RESERVAS_*, XDG_CONFIG_HOME,
+ * CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_* …) is kept.
+ */
+export function cliEnv(agentId: string, base: NodeJS.ProcessEnv = process.env, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined || SECRET_ENV_KEYS.has(k.toUpperCase()) || SECRET_ENV_RE.test(k)) continue;
+    env[k] = v;
+  }
+  env.CLAUDE_RESERVAS_AGENTE = base.CLAUDE_RESERVAS_AGENTE || `nexus-${agentId}`;
+  env.CLAUDE_RESERVAS_ESPERA_MAX_MIN = base.CLAUDE_RESERVAS_ESPERA_MAX_MIN || '10';
+  for (const [k, v] of Object.entries(extra)) if (v !== undefined) env[k] = v;
+  return env;
 }
 
 interface CliResult {
@@ -86,12 +127,14 @@ export class ClaudeCliProvider implements LLMProvider {
   private readonly bin: string;
   private readonly model: string;
   private readonly timeoutSec: number;
+  private readonly effort: string | null;
   private readonly sem: Semaphore;
 
   constructor(private readonly opts: ClaudeCliOptions) {
     this.bin = opts.bin || 'claude-tarea';
     this.model = opts.model || 'sonnet';
     this.timeoutSec = opts.timeoutSec ?? 300;
+    this.effort = effortFrom(opts.effort !== undefined ? opts.effort : process.env.NEXUS_LLM_EFFORT);
     this.sem = new Semaphore(Math.max(1, opts.maxConcurrency ?? 3));
   }
 
@@ -117,6 +160,7 @@ export class ClaudeCliProvider implements LLMProvider {
       // (with --max-turns 1 large schemas end in subtype "error_max_turns", exit 1).
       '--max-turns',
       process.env.NEXUS_LLM_MAX_TURNS || '4',
+      ...(this.effort ? ['--effort', this.effort] : []),
       ...(this.opts.extraArgs ?? []),
     ];
     if (path.basename(this.bin) === 'claude-tarea') {
@@ -183,14 +227,20 @@ export class ClaudeCliProvider implements LLMProvider {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-llm-'));
     try {
       const args = this.buildArgs({ system: req.system, purpose: req.purpose, jsonSchema, model });
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        CLAUDE_RESERVAS_AGENTE: process.env.CLAUDE_RESERVAS_AGENTE || `nexus-${this.opts.agentId}`,
-        CLAUDE_RESERVAS_ESPERA_MAX_MIN: process.env.CLAUDE_RESERVAS_ESPERA_MAX_MIN || '10',
-        ...this.opts.env,
-      };
+      const env = cliEnv(this.opts.agentId, this.opts.baseEnv ?? process.env, this.opts.env);
       req.onProgress?.(`Consultando LLM (${req.purpose})…`, { waiting: false });
-      const res = await this.spawnCli(args, req.prompt, cwd, env, req);
+      let res: { code: number; stdout: string; stderr: string };
+      try {
+        res = await this.spawnCli(args, req.prompt, cwd, env, req);
+      } catch (e) {
+        // A timed-out call still consumed quota/time: always report its usage record.
+        if (e instanceof AgentError && e.code === 'TIMEOUT') {
+          record.durationMs = Date.now() - started;
+          record.error = 'timeout';
+          req.onRecord?.(record);
+        }
+        throw e;
+      }
       record.durationMs = Date.now() - started;
       if (QUOTA_EXIT_CODES.has(res.code)) {
         record.error = `exit ${res.code}`;

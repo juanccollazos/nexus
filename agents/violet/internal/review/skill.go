@@ -119,6 +119,9 @@ func (rv *Reviewer) Run(ctx context.Context, d *contracts.TaskDispatch, rep a2a.
 	headSha := in.HeadSha
 	prTitle := ""
 	prURL := fmt.Sprintf("https://github.com/%s/pull/%d", in.Repo, in.PRNumber)
+	if headSha == "" && diff.HeadSha != "" {
+		headSha = diff.HeadSha // git fallback: the commit that was actually reviewed
+	}
 	if pr != nil {
 		if headSha == "" {
 			headSha = pr.Head.Sha

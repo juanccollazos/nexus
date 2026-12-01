@@ -3,14 +3,17 @@ import { ChangeSetInputSchema, type ChangeOp, type RunRecord } from '@nexus/cont
 import { LearnOutputSchema } from '@nexus/contracts/skills/maintenance';
 import {
   buildChangeSet,
+  existingPatternFor,
   extractFacts,
   latestCompleted,
   referencedKeys,
   repairChangeSet,
+  similarLinks,
+  type IncidentPatternLinks,
   type KnownNode,
   type KnownNodes,
 } from '../src/changeset.ts';
-import { addPacket } from '../src/learn.ts';
+import { addPacket, buildPrompt, lookupFresh } from '../src/learn.ts';
 
 const RUN = 'run_b2c3d4e5f6a7b8c9';
 const CHILD = 'run_child000000001';
@@ -389,5 +392,131 @@ describe('addPacket + output schema', () => {
         lessons: ['x'],
       }),
     ).not.toThrow();
+  });
+});
+
+// ------------------------------------------------------------------ A5: deterministic pattern reuse
+const EXISTING = 'pattern:entrada-de-usuario-sin-validar-en-pricing';
+function recordWithSimilar(matches: unknown[]): RunRecord {
+  const r = sampleRecord() as unknown as { tasks: unknown[] };
+  r.tasks.splice(1, 0, task('similar_incidents', 1, { matches, count: matches.length, recurring: matches.length > 0 }));
+  return r as unknown as RunRecord;
+}
+const knownWithPattern = (version = 5, occurrences = 2) => {
+  const k = knownSeed();
+  k.set(EXISTING, node('Pattern', EXISTING, version, { name: 'Entrada sin validar en pricing', description: 'x', occurrences }));
+  return k;
+};
+const llmSpecific = {
+  rootCause: 'x',
+  solutionSummary: 'y',
+  pattern: { reuseKey: null, slug: 'cantidad-no-entera-en-pricing', name: 'Cantidad no entera en pricing', description: 'Cantidades con coma o negativas' },
+  lessons: ['l'],
+  decision: null,
+};
+
+describe('deterministic pattern reuse (GREEN)', () => {
+  it('extracts similar incidents with their patterns from the run record', () => {
+    const f = extractFacts(recordWithSimilar([{ key: 'incident:inc_b1coupon0001', score: 0.92, patterns: [{ key: EXISTING, label: 'p' }] }]), input);
+    expect(f.similar).toEqual([{ key: 'incident:inc_b1coupon0001', score: 0.92, patternKeys: [EXISTING] }]);
+    expect(referencedKeys(f).keys).toContain(EXISTING); // looked up by key ⇒ correct baseVersion
+  });
+
+  it('links the incident to the related incident pattern, increments occurrences with its baseVersion and relates the LLM pattern', () => {
+    const facts = extractFacts(recordWithSimilar([{ key: 'incident:inc_b1coupon0001', score: 0.4, patterns: [{ key: EXISTING, label: 'p' }] }]), input);
+    const r = buildChangeSet(facts, knownWithPattern(5, 2), llmSpecific);
+    expect(() => ChangeSetInputSchema.parse(r.input)).not.toThrow();
+    expect(r.patternKey).toBe(EXISTING);
+    expect(r.occurrenceKeys).toEqual([EXISTING]);
+    const byKey = new Map(upserts(r.input.ops).map((u) => [u.key, u]));
+    expect(byKey.get(EXISTING)).toMatchObject({ baseVersion: 5, properties: { occurrences: 3, name: 'Entrada sin validar en pricing' } });
+    expect(byKey.get('pattern:cantidad-no-entera-en-pricing')).toMatchObject({ properties: { occurrences: 1, specializes: EXISTING } });
+    expect(byKey.get('pattern:cantidad-no-entera-en-pricing')?.baseVersion).toBeUndefined();
+    expect(edgeSig(r.input.ops)).toEqual(
+      expect.arrayContaining([
+        `INSTANCE_OF incident:${INC} -> ${EXISTING}`,
+        `INSTANCE_OF incident:${INC} -> pattern:cantidad-no-entera-en-pricing`,
+        `RELATES_TO pattern:cantidad-no-entera-en-pricing -> ${EXISTING}`,
+      ]),
+    );
+  });
+
+  it('reuses the pattern of a similar incident with score ≥ 0.6 even if BLUE did not relate it; ignores weaker matches', () => {
+    const base = extractFacts(sampleRecord(), input);
+    const facts = { ...base, plan: { ...base.plan!, relatedIncidentKeys: [] } };
+    const strong: IncidentPatternLinks = new Map([['incident:other', { key: 'incident:other', score: 0.6, patternKeys: [EXISTING] }]]);
+    const weak: IncidentPatternLinks = new Map([['incident:other', { key: 'incident:other', score: 0.59, patternKeys: [EXISTING] }]]);
+    expect(existingPatternFor(facts, knownWithPattern(), strong)?.key).toBe(EXISTING);
+    expect(existingPatternFor(facts, knownWithPattern(), weak)).toBeUndefined();
+    const r = buildChangeSet(facts, knownWithPattern(), llmSpecific, true, weak);
+    expect(r.patternKey).toBe('pattern:cantidad-no-entera-en-pricing'); // LLM's new pattern, no RELATES_TO
+    expect(edgeSig(r.input.ops).some((e) => e.startsWith('RELATES_TO'))).toBe(false);
+  });
+
+  it('works without the LLM and does not double count on re-runs', () => {
+    const facts = extractFacts(recordWithSimilar([{ key: 'incident:inc_b1coupon0001', score: 0.9, patterns: [{ key: EXISTING, label: 'p' }] }]), input);
+    const r = buildChangeSet(facts, knownWithPattern(5, 2), null);
+    expect(r.patternKey).toBe(EXISTING);
+    expect(upserts(r.input.ops).find((u) => u.key === EXISTING)?.properties.occurrences).toBe(3);
+    const known = knownWithPattern(6, 3);
+    known.set(`incident:${INC}`, node('Incident', `incident:${INC}`, 2));
+    const again = buildChangeSet(facts, known, null);
+    expect(upserts(again.input.ops).some((u) => u.key === EXISTING)).toBe(false);
+    expect(edgeSig(again.input.ops)).toContain(`INSTANCE_OF incident:${INC} -> ${EXISTING}`);
+  });
+
+  it('ignores patterns that are unknown to the Brain or not active', () => {
+    const facts = extractFacts(sampleRecord(), input);
+    const links: IncidentPatternLinks = new Map([['incident:inc_b1coupon0001', { key: 'incident:inc_b1coupon0001', score: 1, patternKeys: ['pattern:ghost'] }]]);
+    expect(existingPatternFor(facts, knownSeed(), links)).toBeUndefined();
+    const k = knownWithPattern();
+    k.set(EXISTING, { ...k.get(EXISTING)!, status: 'superseded' });
+    expect(existingPatternFor(facts, k, similarLinks({ similar: [{ key: 'incident:inc_b1coupon0001', score: 1, patternKeys: [EXISTING] }] }))).toBeUndefined();
+  });
+
+  it('keeps the incident → patterns links (and best score) from context packets', () => {
+    const links: IncidentPatternLinks = new Map();
+    const kgn = (type: string, key: string, version = 1) => ({ id: `n_${key}`, type, key, label: key, properties: {}, version, status: 'active' });
+    const packet = (score: number) =>
+      ({ nodes: [], edges: [], similarIncidents: [{ node: kgn('Incident', 'incident:a', 2), score, reason: 'same component', solutions: [], patterns: [kgn('Pattern', 'pattern:p', 4)] }] }) as never;
+    const known: KnownNodes = new Map();
+    addPacket(known, packet(0.7), links);
+    addPacket(known, packet(0.65), links);
+    expect(links.get('incident:a')).toEqual({ key: 'incident:a', score: 0.7, patternKeys: ['pattern:p'] });
+    expect(known.get('pattern:p')?.version).toBe(4);
+  });
+
+  it('on VERSION_CONFLICT re-reads the pattern and recomputes occurrences from the fresh node', async () => {
+    const facts = extractFacts(recordWithSimilar([{ key: 'incident:inc_b1coupon0001', score: 0.9, patterns: [{ key: EXISTING, label: 'p' }] }]), input);
+    const known = knownWithPattern(5, 2);
+    const b = buildChangeSet(facts, known, null);
+    const i = b.input.ops.findIndex((o) => o.op === 'upsert_node' && o.key === EXISTING);
+    const issues = [{ opIndex: i, code: 'VERSION_CONFLICT' as const, message: 'version is 7' }];
+    const first = repairChangeSet(b.input, issues, { ensureKeys: b.ensureKeys });
+    expect(first.needsVersion).toEqual([EXISTING]);
+    // a concurrent run bumped it to occurrences 4 (version 7)
+    const calls: string[] = [];
+    const nexus = {
+      getNode: async (id: string) => {
+        calls.push(`id:${id}`);
+        throw new Error('gone');
+      },
+      getNodeByKey: async (type: string, key: string) => {
+        calls.push(`key:${type}:${key}`);
+        return { node: { ...known.get(EXISTING)!, version: 7, properties: { name: 'Entrada sin validar en pricing', occurrences: 4 } } };
+      },
+      queryContext: async () => ({ nodes: [] }),
+    };
+    const fresh = await lookupFresh({ nexus, signal: new AbortController().signal, run: { nodeId: 'learn' } } as never, [EXISTING], known, RUN);
+    expect(calls).toEqual([`id:${known.get(EXISTING)!.id}`, `key:Pattern:${EXISTING}`]);
+    const r = repairChangeSet(b.input, issues, { ensureKeys: b.ensureKeys, fresh, occurrenceKeys: b.occurrenceKeys });
+    expect(upserts(r.input!.ops).find((u) => u.key === EXISTING)).toMatchObject({ baseVersion: 7, properties: { occurrences: 5 } });
+  });
+
+  it('tells the LLM about the related pattern and to name patterns at component/class level', () => {
+    const facts = extractFacts(sampleRecord(), input);
+    const prompt = buildPrompt(facts, knownWithPattern(), null, null, knownWithPattern().get(EXISTING)!);
+    expect(prompt).toContain('## PATRÓN DE INCIDENTES RELACIONADOS (se reutiliza automáticamente)');
+    expect(prompt).toContain(EXISTING);
   });
 });

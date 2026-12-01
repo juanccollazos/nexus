@@ -8,13 +8,17 @@ import type { ChangeSet, ChangeSetInput, ChangeSetValidationIssue, ContextPacket
 import { LearnOutputSchema, type LearnOutput } from '@nexus/contracts/skills/maintenance';
 import {
   buildChangeSet,
+  existingPatternFor,
   extractFacts,
   flattenTasks,
+  mergeLink,
   patternCandidates,
   referencedKeys,
   repairChangeSet,
+  similarLinks,
   typeOfKey,
   type Enrichment,
+  type IncidentPatternLinks,
   type KnownNode,
   type KnownNodes,
   type RunFacts,
@@ -93,17 +97,18 @@ export async function handleLearn(ctx: HandlerContext): Promise<HandlerResult> {
     return { output, summary: 'Sin incidente identificable: no se actualizó el Company Brain' };
   }
 
-  // --- what already exists in the Brain
+  // --- what already exists in the Brain (+ incident→pattern links of similar incidents)
   ctx.progress('Verificando nodos existentes en el Company Brain…');
   const known: KnownNodes = new Map();
-  addPacket(known, ctx.context);
+  const links = similarLinks(facts);
+  addPacket(known, ctx.context, links);
   let lookupComplete = false;
   try {
     const packet = await ctx.nexus.queryContext(
       { runId: ctx.run.runId || input.runId, nodeId: ctx.run.nodeId, seeds: referencedKeys(facts), purpose: 'knowledge.update: verificar nodos existentes' },
       ctx.signal,
     );
-    addPacket(known, packet);
+    addPacket(known, packet, links);
     lookupComplete = true;
   } catch (e) {
     if (ctx.signal.aborted) throw e;
@@ -112,13 +117,16 @@ export async function handleLearn(ctx: HandlerContext): Promise<HandlerResult> {
   // Exact lookups by key for everything the change set references but the packets did not contain.
   if (await lookupByKey(ctx, referencedKeys(facts), known)) lookupComplete = true;
 
+  const existingPattern = existingPatternFor(facts, known, links);
+  if (existingPattern) ctx.log(`deterministic pattern reuse: ${existingPattern.key} (v${existingPattern.version})`);
+
   // --- LLM enrichment (optional: degrade to the deterministic core on failure)
   let enrichment: Enrichment | null = null;
   try {
     ctx.progress('Sintetizando causa raíz, patrón y lecciones…');
     enrichment = await ctx.llm.generate({
       system: SYSTEM_PROMPT,
-      prompt: buildPrompt(facts, known, ctx.context, record),
+      prompt: buildPrompt(facts, known, ctx.context, record, existingPattern ?? null),
       schema: EnrichmentSchema,
       purpose: 'knowledge',
     });
@@ -128,7 +136,7 @@ export async function handleLearn(ctx: HandlerContext): Promise<HandlerResult> {
   }
 
   // --- build + submit with repair
-  const built = buildChangeSet(facts, known, enrichment, lookupComplete);
+  const built = buildChangeSet(facts, known, enrichment, lookupComplete, links);
   ctx.log(`change set built: ${built.input.ops.length} ops (incident ${built.incidentKey}, pattern ${built.patternKey ?? '—'})`);
   let cs: ChangeSetInput | null = built.input;
   let attempts = 0;
@@ -144,8 +152,10 @@ export async function handleLearn(ctx: HandlerContext): Promise<HandlerResult> {
     if (attempts >= MAX_SUBMISSIONS) break;
     let rep = repairChangeSet(cs, last.issues, { ensureKeys: built.ensureKeys });
     if (rep.needsVersion.length) {
-      const versions = await lookupVersions(ctx, rep.needsVersion, known, input.runId);
-      rep = repairChangeSet(cs, last.issues, { ensureKeys: built.ensureKeys, versions });
+      // VERSION_CONFLICT: re-read the nodes (version + properties) and retry; occurrence counters are recomputed.
+      const fresh = await lookupFresh(ctx, rep.needsVersion, known, input.runId);
+      for (const [k, n] of fresh) known.set(k, n);
+      rep = repairChangeSet(cs, last.issues, { ensureKeys: built.ensureKeys, fresh, occurrenceKeys: built.occurrenceKeys });
     }
     repairNotes.push(...rep.notes);
     if (rep.notes.length) ctx.log(`repair: ${rep.notes.join('; ')}`);
@@ -189,7 +199,8 @@ function toKnown(n: KGNode): KnownNode {
   return { id: n.id, type: n.type, key: n.key, version: n.version, label: n.label, status: n.status, properties: n.properties ?? {} };
 }
 
-export function addPacket(known: KnownNodes, packet: ContextPacket | null | undefined) {
+/** Adds the packet's nodes to `known`; with `links`, also keeps each similar incident → patterns link (and its score). */
+export function addPacket(known: KnownNodes, packet: ContextPacket | null | undefined, links?: IncidentPatternLinks) {
   if (!packet) return;
   const add = (n: KGNode | undefined | null) => {
     if (!n || !n.key) return;
@@ -202,6 +213,12 @@ export function addPacket(known: KnownNodes, packet: ContextPacket | null | unde
     add(s.node);
     for (const x of s.solutions ?? []) add(x);
     for (const x of s.patterns ?? []) add(x);
+    if (links && s.node?.key)
+      mergeLink(links, {
+        key: s.node.key,
+        score: typeof s.score === 'number' ? s.score : 0,
+        patternKeys: (s.patterns ?? []).filter((x) => x?.type === 'Pattern' && x.key).map((x) => x.key),
+      });
   }
 }
 
@@ -229,24 +246,36 @@ async function lookupByKey(ctx: HandlerContext, ref: { keys: string[]; files: st
   return complete;
 }
 
-async function lookupVersions(ctx: HandlerContext, keys: string[], known: KnownNodes, runId: string): Promise<Map<string, number>> {
-  const versions = new Map<string, number>();
+/** Re-reads nodes (current version + properties): by id, else GET /api/brain/nodes/by-key, else a context query. */
+export async function lookupFresh(
+  ctx: Pick<HandlerContext, 'nexus' | 'signal' | 'run'>,
+  keys: string[],
+  known: KnownNodes,
+  runId: string,
+): Promise<Map<string, KnownNode>> {
+  const fresh = new Map<string, KnownNode>();
   for (const k of keys) {
     const id = known.get(k)?.id;
     const type = typeOfKey(k);
     try {
       const detail = id ? await ctx.nexus.getNode(id, ctx.signal) : type ? await ctx.nexus.getNodeByKey(type, k, ctx.signal) : null;
-      if (detail?.node) versions.set(k, detail.node.version);
+      if (detail?.node) fresh.set(k, toKnown(detail.node));
     } catch {}
+    if (!fresh.has(k) && id && type) {
+      try {
+        const detail = await ctx.nexus.getNodeByKey(type, k, ctx.signal);
+        if (detail?.node) fresh.set(k, toKnown(detail.node));
+      } catch {}
+    }
   }
-  const missing = keys.filter((k) => !versions.has(k));
+  const missing = keys.filter((k) => !fresh.has(k));
   if (missing.length) {
     try {
       const packet = await ctx.nexus.queryContext({ runId, nodeId: ctx.run.nodeId, seeds: { keys: missing }, purpose: 'knowledge.update: versiones actuales' }, ctx.signal);
-      for (const n of packet.nodes ?? []) if (missing.includes(n.key)) versions.set(n.key, n.version);
+      for (const n of packet.nodes ?? []) if (missing.includes(n.key)) fresh.set(n.key, toKnown(n));
     } catch {}
   }
-  return versions;
+  return fresh;
 }
 
 /**
@@ -301,8 +330,11 @@ Reglas:
 - Basa todo SOLO en los hechos entregados (registro de ejecución, plan, resultados de QA, PR, despliegue). No inventes.
 - rootCause: una o dos frases técnicas y precisas (archivo/función y por qué falla), en español.
 - solutionSummary: qué se cambió y cómo protege contra el error (1–2 frases), en español.
-- pattern: el patrón general del defecto (p. ej. "Entrada de usuario sin validar en el módulo de precios").
-  Si uno de los PATRONES EXISTENTES describe el mismo tipo de defecto, REUTILÍZALO poniendo su clave exacta en
+- pattern: el patrón general del defecto, nombrado a nivel de componente/clase de defecto y nunca por el valor concreto
+  ni por una función puntual (p. ej. "Entrada de usuario sin validar en el componente pricing", no "Cupón NOEXISTE en applyCoupon").
+  Si se indica un PATRÓN DE INCIDENTES RELACIONADOS, el incidente se vincula a él automáticamente: pon su clave en reuseKey,
+  o propone uno nuevo (reuseKey = null) SOLO si es una especialización más específica de ese patrón (se enlazará con RELATES_TO).
+  Si no, y uno de los PATRONES EXISTENTES describe el mismo tipo de defecto, REUTILÍZALO poniendo su clave exacta en
   reuseKey (y copia su nombre). Si no, reuseKey = null y propone slug (kebab-case, ascii), name y description.
   Usa null solo si no hay ningún patrón identificable.
 - lessons: 2–5 lecciones accionables y concretas para futuros incidentes (en español), incluyendo lo que enseñaron
@@ -310,7 +342,7 @@ Reglas:
 - decision: SOLO si la estrategia fue "structural": la decisión de arquitectura adoptada (slug kebab-case, topic corto y
   específico que no choque con las decisiones existentes salvo que realmente la reemplace, rationale). Si no, null.`;
 
-function buildPrompt(f: RunFacts, known: KnownNodes, context: ContextPacket | null, record: RunRecord | null): string {
+export function buildPrompt(f: RunFacts, known: KnownNodes, context: ContextPacket | null, record: RunRecord | null, existingPattern: KnownNode | null = null): string {
   const patterns = patternCandidates(known).map((p) => ({
     key: p.key,
     name: p.properties.name ?? p.label,
@@ -350,6 +382,16 @@ function buildPrompt(f: RunFacts, known: KnownNodes, context: ContextPacket | nu
       '```json',
       JSON.stringify(facts, null, 2),
       '```',
+      ...(existingPattern
+        ? [
+            '## PATRÓN DE INCIDENTES RELACIONADOS (se reutiliza automáticamente)',
+            JSON.stringify(
+              { key: existingPattern.key, name: existingPattern.properties.name ?? existingPattern.label, description: existingPattern.properties.description ?? '', occurrences: existingPattern.properties.occurrences ?? 1 },
+              null,
+              2,
+            ),
+          ]
+        : []),
       '## PATRONES EXISTENTES EN EL BRAIN',
       patterns.length ? JSON.stringify(patterns, null, 2) : '(ninguno)',
       '## DECISIONES ACTIVAS EN EL BRAIN',

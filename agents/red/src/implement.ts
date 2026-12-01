@@ -1,8 +1,9 @@
 /** RED — code.implement: apply the plan on branch nexus/<runId>, commit, push, open/update the PR. */
 import { z } from 'zod';
-import { AgentError, clip, packFiles, type HandlerContext, type HandlerResult } from '@nexus/agent-sdk';
-import { CodeEditsSchema, type ImplementOutput, type Plan } from '@nexus/contracts/skills/maintenance';
+import { AgentError, clip, normalizeRepoPath, packFiles, type HandlerContext, type HandlerResult } from '@nexus/agent-sdk';
+import { type ImplementOutput, type Plan } from '@nexus/contracts/skills/maintenance';
 import { CHAOS_INSTRUCTION, RED_SYSTEM } from './prompts.ts';
+import { checkEditPath, codeEditsSchemaFor } from './validate.ts';
 
 const LoosePlan = z.looseObject({
   version: z.number().int().default(1),
@@ -19,6 +20,8 @@ const LoosePlan = z.looseObject({
   recurrence: z.looseObject({ isRecurring: z.boolean().default(false), relatedIncidentKeys: z.array(z.string()).default([]), explanation: z.string().default('') }).nullish(),
 });
 
+export type ImplementPlan = z.infer<typeof LoosePlan>;
+
 export const ImplementInputSchema = z.looseObject({
   plan: LoosePlan,
   repo: z.string().min(3),
@@ -34,7 +37,7 @@ export function prTitle(plan: Pick<Plan, 'title'>) {
   return `[NEXUS] ${plan.title}`.slice(0, 250);
 }
 
-export function prBody(o: { plan: z.infer<typeof LoosePlan>; incidentId: string | null | undefined; runId: string; iteration: number; chaos: boolean; uiBase: string }) {
+export function prBody(o: { plan: ImplementPlan; incidentId: string | null | undefined; runId: string; iteration: number; chaos: boolean; uiBase: string }) {
   const p = o.plan;
   const lines = [
     `> Pull Request generado por **NEXUS** (agente RED) — mantenimiento autónomo.`,
@@ -66,6 +69,16 @@ export function prBody(o: { plan: z.infer<typeof LoosePlan>; incidentId: string 
 
 const clean = (p: string) => p.trim().replace(/^\.\//, '').replace(/^\/+/, '');
 
+/** Plan paths RED may touch (filesInvolved ∪ expectedChanges), normalized; invalid ones are ignored. */
+export function planPaths(plan: Pick<ImplementPlan, 'filesInvolved' | 'expectedChanges'>): string[] {
+  const out = new Set<string>();
+  for (const f of [...plan.filesInvolved, ...plan.expectedChanges.map((c) => c.file)]) {
+    const n = normalizeRepoPath(f);
+    if (n.ok) out.add(n.path);
+  }
+  return [...out];
+}
+
 export async function handleImplement(ctx: HandlerContext): Promise<HandlerResult> {
   const input = ctx.input as ImplementInput;
   const plan = input.plan;
@@ -81,7 +94,7 @@ export async function handleImplement(ctx: HandlerContext): Promise<HandlerResul
   ctx.log(created ? `branch ${branch} created from origin/${BASE_BRANCH}` : `branch ${branch} reused (iteration ${iteration})`);
 
   // Files to read: plan files + expected changes; plus QA tests already in the branch (read-only context).
-  const planFiles = [...new Set([...plan.filesInvolved, ...plan.expectedChanges.map((c) => c.file)].map(clean))].filter(Boolean);
+  const planFiles = planPaths(plan);
   const current = planFiles.map((p) => ({ path: p, content: repo.readFile(p) }));
   const qaTests = (await repo.listFiles('tests/nexus')).slice(0, 4).map((p) => ({ path: p, content: repo.readFile(p) ?? '' }));
   const existingTests = (await repo.listFiles('tests'))
@@ -111,10 +124,12 @@ export async function handleImplement(ctx: HandlerContext): Promise<HandlerResul
   sections.push('Devuelve las ediciones (contenido completo por archivo), el mensaje de commit, outOfScope y notes.');
 
   ctx.progress(chaos ? 'Generando el parche (simulacro de caos)…' : `Implementando el plan v${plan.version}…`);
+  // Edit policy as a schema refinement: path/elision/shrink/syntax violations trigger the SDK repair attempt.
+  const allowed = new Set(planFiles);
   const edits = await ctx.llm.generate({
     system: RED_SYSTEM,
     prompt: sections.join('\n\n'),
-    schema: CodeEditsSchema,
+    schema: codeEditsSchemaFor({ planFiles, readCurrent: (p) => repo.readFile(p) }),
     purpose: chaos ? 'edits-chaos' : 'edits',
   });
 
@@ -122,11 +137,13 @@ export async function handleImplement(ctx: HandlerContext): Promise<HandlerResul
   ctx.progress(`Aplicando ${edits.edits.length} edición(es)…`);
   const written: string[] = [];
   for (const e of edits.edits) {
-    const p = clean(e.path);
-    if (p.startsWith('tests/nexus/')) {
-      ctx.log(`skipping edit to QA test file ${p} (owned by YELLOW)`);
+    const pc = checkEditPath(e.path, allowed);
+    if (!pc.ok) throw new AgentError('INVALID_OUTPUT', pc.error, { retryable: true }); // unreachable: validated above
+    if (pc.skip) {
+      ctx.log(`skipping edit to ${pc.path}: ${pc.skip}`);
       continue;
     }
+    const p = pc.path;
     if (repo.readFile(p) === e.content) continue;
     written.push(repo.writeFile(p, e.content.endsWith('\n') ? e.content : e.content + '\n'));
   }

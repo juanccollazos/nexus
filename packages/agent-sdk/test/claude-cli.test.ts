@@ -4,7 +4,7 @@ import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import type { LLMCallRecord } from '@nexus/contracts';
-import { AgentError, ClaudeCliProvider, parseCliStdout } from '../src/index.ts';
+import { AgentError, ClaudeCliProvider, cliEnv, effortFrom, parseCliStdout } from '../src/index.ts';
 
 /**
  * Fake CLI named `claude-tarea`: records argv/stdin and behaves according to FAKE_MODE.
@@ -18,7 +18,7 @@ fs.writeFileSync(dir + '/count', String(n));
 let stdin = '';
 process.stdin.on('data', (d) => (stdin += d));
 process.stdin.on('end', () => {
-  fs.writeFileSync(dir + '/call' + n + '.json', JSON.stringify({ argv: process.argv.slice(2), stdin, env: { agente: process.env.CLAUDE_RESERVAS_AGENTE } }));
+  fs.writeFileSync(dir + '/call' + n + '.json', JSON.stringify({ argv: process.argv.slice(2), stdin, env: { agente: process.env.CLAUDE_RESERVAS_AGENTE }, envAll: process.env }));
   const mode = process.env.FAKE_MODE;
   const base = { type: 'result', subtype: 'success', is_error: false, result: '', total_cost_usd: 0.0123, duration_ms: 900,
     usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50, cache_creation_input_tokens: 10 },
@@ -43,7 +43,7 @@ beforeAll(() => {
   fs.writeFileSync(path.join(binDir, 'claude-tarea'), FAKE, { mode: 0o755 });
 });
 
-function provider(mode: string, timeoutSec = 30) {
+function provider(mode: string, timeoutSec = 30, extra: { effort?: string | null; baseEnv?: NodeJS.ProcessEnv } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-run-'));
   const p = new ClaudeCliProvider({
     agentId: 'blue',
@@ -52,6 +52,8 @@ function provider(mode: string, timeoutSec = 30) {
     timeoutSec,
     maxConcurrency: 2,
     env: { FAKE_MODE: mode, FAKE_DIR: dir },
+    effort: extra.effort === undefined ? null : extra.effort,
+    ...(extra.baseEnv ? { baseEnv: extra.baseEnv } : {}),
   });
   const records: LLMCallRecord[] = [];
   const progress: Array<{ text: string; waiting?: boolean }> = [];
@@ -146,9 +148,58 @@ describe('ClaudeCliProvider', () => {
     expect(() => process.kill(pid, 0)).toThrow();
   });
 
-  it('times out and kills a hung CLI', async () => {
+  it('times out and kills a hung CLI, still reporting the usage record', async () => {
     const t = provider('hang', 1);
     await expect(t.call()).rejects.toMatchObject({ code: 'TIMEOUT', retryable: true });
+    expect(t.records).toHaveLength(1);
+    expect(t.records[0]).toMatchObject({ purpose: 'plan', ok: false, error: 'timeout' });
+    expect(t.records[0]!.durationMs).toBeGreaterThanOrEqual(900);
+  });
+
+  it('passes --effort only when NEXUS_LLM_EFFORT is a valid level', async () => {
+    const t = provider('ok', 30, { effort: 'high' });
+    await t.call();
+    const a = JSON.parse(fs.readFileSync(path.join(t.dir, 'call1.json'), 'utf8')).argv as string[];
+    expect(a[a.indexOf('--effort') + 1]).toBe('high');
+    const none = new ClaudeCliProvider({ agentId: 'red', bin: '/usr/bin/claude', effort: null });
+    expect(none.buildArgs({ system: 's', purpose: 'x', jsonSchema: '{}' })).not.toContain('--effort');
+    const bad = new ClaudeCliProvider({ agentId: 'red', bin: '/usr/bin/claude', effort: 'turbo' });
+    expect(bad.buildArgs({ system: 's', purpose: 'x', jsonSchema: '{}' })).not.toContain('--effort');
+    expect([effortFrom('LOW'), effortFrom(' medium '), effortFrom(''), effortFrom(undefined)]).toEqual(['low', 'medium', null, null]);
+  });
+
+  it('never passes NEXUS/GitHub credentials to the CLI process', async () => {
+    const baseEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: '/home/demo',
+      XDG_CONFIG_HOME: '/home/demo/.config',
+      CLAUDE_CODE_OAUTH_TOKEN: 'oauth-keep',
+      CLAUDE_RESERVAS_AGENTE: 'nexus-blue-custom',
+      GITHUB_TOKEN: 'ghp_secret',
+      GH_TOKEN: 'gh_secret',
+      NEXUS_AGENT_TOKEN: 'agent-secret',
+      NEXUS_MASTER_SECRET: 'master-secret',
+      NEXUS_INGEST_TOKEN: 'ingest-secret',
+      NEXUS_LLM_MODEL: 'sonnet',
+    };
+    const t = provider('ok', 30, { baseEnv });
+    await t.call();
+    const env = JSON.parse(fs.readFileSync(path.join(t.dir, 'call1.json'), 'utf8')).envAll as Record<string, string>;
+    for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'NEXUS_AGENT_TOKEN', 'NEXUS_MASTER_SECRET', 'NEXUS_INGEST_TOKEN']) expect(env).not.toHaveProperty(k);
+    expect(env).toMatchObject({
+      HOME: '/home/demo',
+      XDG_CONFIG_HOME: '/home/demo/.config',
+      CLAUDE_CODE_OAUTH_TOKEN: 'oauth-keep',
+      CLAUDE_RESERVAS_AGENTE: 'nexus-blue-custom',
+      CLAUDE_RESERVAS_ESPERA_MAX_MIN: '10',
+      NEXUS_LLM_MODEL: 'sonnet',
+    });
+    expect(JSON.stringify(env)).not.toMatch(/secret/);
+  });
+
+  it('cliEnv strips secrets, keeps the rest and applies explicit extras', () => {
+    const env = cliEnv('red', { PATH: '/bin', HOME: '/h', GITHUB_TOKEN: 'x', NEXUS_FOO_SECRET: 'y', ANTHROPIC_API_KEY: 'k' }, { EXTRA: '1' });
+    expect(env).toEqual({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'k', EXTRA: '1', CLAUDE_RESERVAS_AGENTE: 'nexus-red', CLAUDE_RESERVAS_ESPERA_MAX_MIN: '10' });
   });
 
   it('parses stdout with stray lines', () => {

@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { AgentCardSchema, getNexusProfile, type NexusAgentProfile, type Permission } from '@nexus/contracts';
-import { AgentError, RepoTool, redactText } from '../src/index.ts';
+import { AgentError, RepoTool, normalizeRepoPath, redactText } from '../src/index.ts';
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
 const profileOf = (id: string) => getNexusProfile(AgentCardSchema.parse(JSON.parse(fs.readFileSync(path.join(root, 'agents', id, 'agent-card.json'), 'utf8'))));
@@ -143,6 +143,54 @@ describe('RepoTool (BLUE profile: read-only)', () => {
 
   it('an agent without repo:read cannot clone', async () => {
     await denied(tool('green').clone());
+  });
+});
+
+describe('RepoTool hardening (raw git/gh are internal; every write path is guarded)', () => {
+  it('does not expose raw git/gh/token access at runtime', () => {
+    const r = tool('red') as unknown as Record<string, unknown>;
+    for (const k of ['git', 'gh', 'gitOut', 'authArgs', 'secrets', 'o']) expect(r[k]).toBeUndefined();
+    const methods = Object.getOwnPropertyNames(RepoTool.prototype);
+    expect(methods).not.toContain('git');
+    expect(methods).not.toContain('gh');
+    expect(JSON.stringify(r)).not.toContain('supersecret');
+  });
+
+  it('refuses to push to main through any public method or ref spelling', async () => {
+    const r = tool('red');
+    await r.clone({ auth: true });
+    await r.checkoutBranch('nexus/run_2');
+    for (const b of ['main', 'refs/heads/main', 'MAIN', ' main ']) expect(await denied(r.push(b))).toMatch(/protected/);
+    for (const b of ['nexus/x:refs/heads/main', 'HEAD:main', '-f', 'a..b', 'nexus/../main', '']) await denied(r.push(b));
+    expect(await denied(r.createPr({ title: 't', body: 'b', head: 'main', base: 'nexus/run_2' }))).toMatch(/protected/);
+    await denied(r.createPr({ title: 't', body: 'b', head: 'nexus/run_2', base: 'nexus/run_2' }));
+    await denied(r.checkoutRemote('main --upload-pack=evil'));
+    expect(git(r.dir, 'ls-remote', '--heads', 'origin', 'main')).toBeTruthy(); // main untouched
+  });
+
+  it('YELLOW (tests-only) cannot open/update PRs, merge or push outside nexus/*', async () => {
+    const y = tool('yellow');
+    await denied(y.createPr({ title: 't', body: 'b', head: 'nexus/run_1', base: 'main' }));
+    await denied(y.updatePr(1, { title: 'x' }));
+    await denied(y.mergePr(1, 'abcdef1'));
+    await denied(y.push('feature/x'));
+  });
+
+  it('validates PR numbers, SHAs and revision ranges before calling GitHub/git', async () => {
+    const r = tool('red');
+    await expect(r.mergePr(0, 'abcdef1')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(r.mergePr(1, 'not a sha')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    await expect(r.diffNames('--output=/tmp/x')).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+  });
+
+  it('normalizes paths before checking them', () => {
+    expect(normalizeRepoPath('./src//pricing.ts')).toEqual({ ok: true, path: 'src/pricing.ts' });
+    expect(normalizeRepoPath('src\\pricing.ts')).toEqual({ ok: true, path: 'src/pricing.ts' });
+    for (const bad of ['', '  ', '/etc/passwd', 'C:/x.ts', '~/x', '../x', 'src/../../x', 'src/../x.ts', '.git/config', '.GIT/hooks/pre-commit', 'a/.git/x', '.github/workflows/ci.yml', './.github/x'])
+      expect(normalizeRepoPath(bad).ok).toBe(false);
+    const r = tool('red');
+    expect(r.checkWritable('./src/./pricing.ts')).toBe('src/pricing.ts');
+    expect(() => r.checkWritable('\\etc\\passwd')).toThrow(/absoluta|outside|Refusing/);
   });
 });
 

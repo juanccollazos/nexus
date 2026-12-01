@@ -25,15 +25,38 @@ import {
   type ParsedReport,
 } from './vitest-report.ts';
 
-const SECRET_ENV = ['GITHUB_TOKEN', 'GH_TOKEN', 'NEXUS_AGENT_TOKEN', 'NEXUS_MASTER_SECRET', 'NEXUS_INGEST_TOKEN', 'ANTHROPIC_API_KEY'];
+const SECRET_ENV = ['GITHUB_TOKEN', 'GH_TOKEN', 'NEXUS_AGENT_TOKEN', 'NEXUS_MASTER_SECRET', 'NEXUS_INGEST_TOKEN', 'ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'VERCEL_TOKEN'];
+const SECRET_RE = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY|CREDENTIAL)/i;
 const INSTALL_TIMEOUT_MS = 10 * 60_000;
 const VITEST_TIMEOUT_MS = 5 * 60_000;
 
-/** Env for running repository code (npm / vitest): never leaks agent credentials. */
-export function sandboxEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, CI: 'true', NO_COLOR: '1', FORCE_COLOR: '0', NODE_OPTIONS: '' };
-  for (const k of SECRET_ENV) delete env[k];
-  return env;
+/**
+ * Env for `npm ci`: the agent env minus every credential, with the real HOME (so the npm cache works).
+ * npm lifecycle scripts run here too, so nothing secret may reach it.
+ */
+export function installEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) if (v !== undefined && !SECRET_ENV.includes(k) && !SECRET_RE.test(k)) env[k] = v;
+  delete env.NODE_OPTIONS;
+  return { ...env, CI: '1', NO_COLOR: '1', FORCE_COLOR: '0' };
+}
+
+/**
+ * Minimal env for running untrusted code (LLM-written tests + the PR's code under Vitest): only PATH, LANG,
+ * CI=1 and a throw-away HOME; NODE_OPTIONS unset; no agent/GitHub credentials, no user config.
+ */
+export function testEnv(home: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  // The node running this agent first, so `#!/usr/bin/env node` (vitest bin) resolves to the same runtime.
+  const nodeDir = path.dirname(process.execPath);
+  const basePath = base.PATH ?? '/usr/local/bin:/usr/bin:/bin';
+  return {
+    PATH: basePath.split(path.delimiter).includes(nodeDir) ? basePath : `${nodeDir}${path.delimiter}${basePath}`,
+    LANG: base.LANG || 'C.UTF-8',
+    HOME: home,
+    CI: '1',
+    NO_COLOR: '1',
+    FORCE_COLOR: '0',
+  };
 }
 
 export function testPathFor(incidentId: string | undefined, fallback: string): string {
@@ -42,6 +65,18 @@ export function testPathFor(incidentId: string | undefined, fallback: string): s
 }
 
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
+
+/**
+ * Runs two independent steps concurrently and waits for BOTH to settle before returning or throwing, so a failing
+ * step never leaves the other (npm ci writing node_modules, or an LLM call) running behind a retried task.
+ * When both fail, the first step's error wins.
+ */
+export async function inParallel<A, B>(a: () => Promise<A>, b: () => Promise<B>): Promise<[A, B]> {
+  const [ra, rb] = await Promise.allSettled([Promise.resolve().then(a), Promise.resolve().then(b)]);
+  if (ra.status === 'rejected') throw ra.reason;
+  if (rb.status === 'rejected') throw rb.reason;
+  return [ra.value, rb.value];
+}
 
 /** `npm ci` (or `npm install` without lockfile), skipped when node_modules matches the lockfile hash. */
 export async function installDeps(dir: string, ctx: Pick<HandlerContext, 'log' | 'progress' | 'signal'>): Promise<'reused' | 'installed' | 'none'> {
@@ -58,7 +93,7 @@ export async function installDeps(dir: string, ctx: Pick<HandlerContext, 'log' |
   ctx.progress(hasLock ? 'Instalando dependencias (npm ci)…' : 'Instalando dependencias (npm install)…');
   const args = hasLock ? ['ci', '--no-audit', '--no-fund', '--prefer-offline'] : ['install', '--no-audit', '--no-fund'];
   const t0 = Date.now();
-  await exec('npm', args, { cwd: dir, env: sandboxEnv(), timeoutMs: INSTALL_TIMEOUT_MS, signal: ctx.signal });
+  await exec('npm', args, { cwd: dir, env: installEnv(), timeoutMs: INSTALL_TIMEOUT_MS, signal: ctx.signal });
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   fs.writeFileSync(marker, hash);
   ctx.log(`npm ${args[0]} done in ${Date.now() - t0} ms`);
@@ -72,13 +107,15 @@ export async function runVitest(
 ): Promise<{ report: ParsedReport; output: string }> {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-vitest-'));
   const outFile = path.join(tmp, 'report.json');
+  const home = path.join(tmp, 'home'); // throw-away HOME for untrusted code
+  fs.mkdirSync(home);
   const local = path.join(dir, 'node_modules', '.bin', 'vitest');
   const [cmd, pre] = fs.existsSync(local) ? [local, []] : ['npx', ['--yes', 'vitest']];
   const t0 = Date.now();
   try {
     const res = await exec(cmd, [...pre, 'run', '--reporter=json', `--outputFile=${outFile}`], {
       cwd: dir,
-      env: sandboxEnv(),
+      env: testEnv(home),
       timeoutMs: VITEST_TIMEOUT_MS,
       signal: ctx.signal,
       allowFailure: true,
@@ -204,8 +241,8 @@ export function diagnose(
       `La corrección no cumple ${unmet.length || 'algunos'} criterio(s) de aceptación${unmet.length ? `: ${unmet.map((c) => `"${c.criterion}"`).join('; ')}` : ''}.` +
       (f ? ` Ejemplo: "${f.test}" — ${f.message}${f.expected || f.actual ? ` (esperado ${f.expected ?? '?'}, obtenido ${f.actual ?? '?'})` : ''}.` : ''),
     recommendation:
-      'BLUE debe revisar el plan: la solución actual solo cubre parte de los casos. Reemplazar el parche puntual por una validación general ' +
-      '(solución estructural) que maneje toda la clase de entradas inválidas respetando las reglas de negocio, y volver a implementar.',
+      'BLUE debe revisar el plan: la solución actual solo cubre parte de los casos. Reemplazar el parche puntual por una corrección general y robusta ' +
+      'de la causa raíz que maneje toda la clase de entradas inválidas respetando las reglas de negocio, y volver a implementar.',
   };
 }
 
@@ -223,10 +260,7 @@ export async function handleQa(ctx: HandlerContext): Promise<HandlerResult> {
   if (changes.headSha && branchSha !== changes.headSha)
     ctx.log(`branch head ${branchSha.slice(0, 8)} differs from implement headSha ${changes.headSha.slice(0, 8)} — validating the current head`);
 
-  // 2. Dependencies
-  await installDeps(tool.dir, ctx);
-
-  // 3. Regression tests (reuse when the criteria did not change)
+  // 2+3. Dependencies (npm ci) and regression tests (LLM) in parallel; tests are reused when the criteria did not change.
   const criteriaHash = hashCriteria(plan.acceptanceCriteria);
   const existing = tool.readFile(testPath);
   const existingMeta = parseMeta(existing);
@@ -237,11 +271,18 @@ export async function handleQa(ctx: HandlerContext): Promise<HandlerResult> {
   if (existing && existingMeta && existingMeta.criteriaHash === criteriaHash) {
     ctx.log(`reusing ${testPath} (criteria unchanged, ${existingMeta.cases.length} cases)`);
     ctx.progress('Reutilizando las pruebas de regresión de la iteración anterior (criterios sin cambios)…');
+    await installDeps(tool.dir, ctx);
     meta = existingMeta;
     content = existing;
   } else {
-    files = await collectPromptFiles(tool, input, testPath);
-    const g = await generateTests(ctx, input, testPath, files);
+    ctx.progress('Instalando dependencias y generando las pruebas de regresión en paralelo…');
+    const [, g] = await inParallel(
+      () => installDeps(tool.dir, ctx),
+      async () => {
+        files = await collectPromptFiles(tool, input, testPath);
+        return generateTests(ctx, input, testPath, files);
+      },
+    );
     meta = { criteriaHash, mapping: g.mapping, cases: g.cases, incidentId: input.incident?.incidentId, planVersion: plan.version ?? input.iteration };
     content = withMeta(g.content, meta);
     tool.writeFile(testPath, content);

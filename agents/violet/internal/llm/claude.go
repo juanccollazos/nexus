@@ -30,6 +30,16 @@ type Config struct {
 	AgentID        string        // used in the claude-tarea task label "nexus:<agent>:<purpose>"
 	ExtraEnv       []string      // appended to the process environment
 	KillGrace      time.Duration // SIGTERM → SIGKILL grace period (default 3 s)
+	Effort         string        // NEXUS_LLM_EFFORT: low|medium|high ⇒ "--effort <v>"; empty/invalid ⇒ flag omitted
+}
+
+// ValidEffort normalizes an effort level ("" when unset or not one of low|medium|high).
+func ValidEffort(v string) string {
+	switch e := strings.ToLower(strings.TrimSpace(v)); e {
+	case "low", "medium", "high":
+		return e
+	}
+	return ""
 }
 
 // Request is one structured-output generation.
@@ -89,7 +99,7 @@ func (c *Client) Args(req Request) []string {
 	if filepath.Base(c.cfg.Bin) == "claude-tarea" {
 		args = append(args, fmt.Sprintf("nexus:%s:%s", c.cfg.AgentID, req.Purpose), "--tipo", "nexus", "--estimado", "1", "--")
 	}
-	return append(args,
+	args = append(args,
 		"-p", "--output-format", "json",
 		"--json-schema", string(req.Schema),
 		"--model", c.cfg.Model,
@@ -101,6 +111,10 @@ func (c *Client) Args(req Request) []string {
 		"--no-session-persistence",
 		"--max-turns", maxTurns(),
 	)
+	if e := ValidEffort(c.cfg.Effort); e != "" {
+		args = append(args, "--effort", e)
+	}
+	return args
 }
 
 var (
@@ -219,8 +233,30 @@ func (c *Client) Generate(ctx context.Context, req Request, onWaiting func(bool)
 	return structured, rec, nil
 }
 
+// secretEnv reports variables the CLI must never receive (NEXUS/GitHub credentials).
+func secretEnv(key string) bool {
+	k := strings.ToUpper(key)
+	switch k {
+	case "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PAT", "NEXUS_AGENT_TOKEN", "NEXUS_MASTER_SECRET", "NEXUS_INGEST_TOKEN", "VERCEL_TOKEN", "NGROK_AUTHTOKEN":
+		return true
+	}
+	if strings.HasPrefix(k, "NEXUS_") && (strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET")) {
+		return true
+	}
+	return (strings.HasPrefix(k, "GITHUB_") || strings.HasPrefix(k, "GH_")) && strings.Contains(k, "TOKEN")
+}
+
+// env is the CLI environment: the process env minus credentials (HOME, PATH, CLAUDE_RESERVAS_*,
+// XDG_CONFIG_HOME, CLAUDE_CODE_OAUTH_TOKEN… are kept), plus ExtraEnv and the reservation defaults.
 func (c *Client) env() []string {
-	env := append(os.Environ(), c.cfg.ExtraEnv...)
+	var env []string
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); secretEnv(k) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, c.cfg.ExtraEnv...)
 	has := func(k string) bool {
 		for _, kv := range env {
 			if strings.HasPrefix(kv, k+"=") && len(kv) > len(k)+1 {

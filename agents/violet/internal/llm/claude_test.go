@@ -209,3 +209,47 @@ func assertDead(t *testing.T, dir string) {
 	}
 	t.Fatalf("grandchild %s still alive after the process group kill", pid)
 }
+
+func TestArgsEffort(t *testing.T) {
+	has := func(args []string, v string) bool {
+		for i, a := range args {
+			if a == "--effort" && i+1 < len(args) && args[i+1] == v {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(New(Config{Bin: "/usr/bin/claude", Effort: "high"}).Args(req()), "high") {
+		t.Fatal("--effort high expected")
+	}
+	if !has(New(Config{Bin: "claude-tarea", Effort: " LOW "}).Args(req()), "low") {
+		t.Fatal("effort must be normalized")
+	}
+	for _, e := range []string{"", "turbo"} {
+		for _, a := range New(Config{Bin: "/usr/bin/claude", Effort: e}).Args(req()) {
+			if a == "--effort" {
+				t.Fatalf("effort %q must not add --effort", e)
+			}
+		}
+	}
+}
+
+func TestEnvStripsCredentialsButKeepsCLIAuth(t *testing.T) {
+	for k, v := range map[string]string{
+		"GITHUB_TOKEN": "ghp_x", "GH_TOKEN": "gh_x", "NEXUS_AGENT_TOKEN": "agent-secret", "NEXUS_MASTER_SECRET": "master-secret",
+		"NEXUS_INGEST_TOKEN": "ingest-secret", "CLAUDE_CODE_OAUTH_TOKEN": "oauth-keep", "XDG_CONFIG_HOME": "/cfg", "CLAUDE_RESERVAS_AGENTE": "nexus-violet-x",
+	} {
+		t.Setenv(k, v)
+	}
+	env := strings.Join(New(Config{AgentID: "violet"}).env(), "\n")
+	for _, bad := range []string{"GITHUB_TOKEN=", "GH_TOKEN=", "NEXUS_AGENT_TOKEN=", "NEXUS_MASTER_SECRET=", "NEXUS_INGEST_TOKEN=", "secret", "ghp_x"} {
+		if strings.Contains(env, bad) {
+			t.Fatalf("CLI env leaks %q", bad)
+		}
+	}
+	for _, good := range []string{"CLAUDE_CODE_OAUTH_TOKEN=oauth-keep", "XDG_CONFIG_HOME=/cfg", "CLAUDE_RESERVAS_AGENTE=nexus-violet-x", "CLAUDE_RESERVAS_ESPERA_MAX_MIN=10", "PATH="} {
+		if !strings.Contains(env, good) {
+			t.Fatalf("CLI env misses %q", good)
+		}
+	}
+}

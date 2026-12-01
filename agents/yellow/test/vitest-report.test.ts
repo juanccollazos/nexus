@@ -178,7 +178,8 @@ describe('criteria mapping and verdict', () => {
     const d = diagnose('fail', rep, res, TEST, 'abcdef1234567890');
     expect(d.suspectedCause).toContain('no cumple');
     expect(d.suspectedCause).toContain('Las cantidades deben ser enteros entre 1 y 99');
-    expect(d.recommendation).toContain('estructural');
+    expect(d.recommendation).toContain('corrección general y robusta de la causa raíz');
+    expect(d.recommendation).not.toContain('estructural');
     const ok = diagnose('pass', rep, res, TEST, 'abcdef1234567890');
     expect(ok.suspectedCause).toBeNull();
     expect(ok.recommendation).toContain('abcdef12');

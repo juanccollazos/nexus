@@ -17,18 +17,29 @@ type GitHub struct {
 	BaseURL   string // default https://api.github.com
 	Client    *http.Client
 	UserAgent string
+	// GitRemote enables the anonymous git fallback when the REST API is rate limited or down
+	// (e.g. "https://github.com"; "" disables it). Set by NewGitHub only for the public GitHub API.
+	GitRemote  string
+	GitBin     string        // default "git"
+	GitTimeout time.Duration // default 120 s
 }
+
+const defaultAPI = "https://api.github.com"
 
 // NewGitHub returns a client for the given API base URL.
 func NewGitHub(baseURL string) *GitHub {
 	if baseURL == "" {
-		baseURL = "https://api.github.com"
+		baseURL = defaultAPI
 	}
-	return &GitHub{
+	g := &GitHub{
 		BaseURL:   strings.TrimRight(baseURL, "/"),
 		Client:    &http.Client{Timeout: 30 * time.Second},
 		UserAgent: "nexus-violet-security-reviewer",
 	}
+	if g.BaseURL == defaultAPI {
+		g.GitRemote = "https://github.com"
+	}
+	return g
 }
 
 var repoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
@@ -77,9 +88,10 @@ type PRInfo struct {
 
 // Diff is the unified diff of a PR plus the list of changed files.
 type Diff struct {
-	Text   string
-	Files  []string
-	Source string // "pulls.diff" | "compare.diff" | "pulls.files"
+	Text    string
+	Files   []string
+	Source  string // "pulls.diff" | "compare.diff" | "pulls.files" | "git"
+	HeadSha string // commit reviewed (set by the git fallback)
 }
 
 func (g *GitHub) get(ctx context.Context, path, accept string, limit int64) ([]byte, error) {
@@ -127,7 +139,29 @@ func (g *GitHub) FetchPR(ctx context.Context, repo string, number int) (*PRInfo,
 // (e.g. YELLOW pushed tests meanwhile), the diff base...headSha is used so the review is bound to
 // the exact SHA that RED produced. Falls back to the /files list when the diff media type fails
 // (GitHub answers 406 for very large diffs).
+//
+// When the REST API is rate limited (403/429) or unavailable, the diff is computed with anonymous git instead
+// (FetchDiffGit), still bound to headSha. A 404 (PR does not exist) is returned as is.
 func (g *GitHub) FetchDiff(ctx context.Context, repo string, number int, headSha string, pr *PRInfo) (*Diff, error) {
+	d, apiErr := g.fetchDiffAPI(ctx, repo, number, headSha, pr)
+	if apiErr == nil {
+		return d, nil
+	}
+	if !g.shouldFallBackToGit(ctx, apiErr) {
+		return nil, apiErr
+	}
+	base := "main"
+	if pr != nil && pr.Base.Ref != "" {
+		base = pr.Base.Ref
+	}
+	gd, gerr := g.FetchDiffGit(ctx, repo, number, headSha, base)
+	if gerr == nil {
+		return gd, nil
+	}
+	return nil, fmt.Errorf("%w (git fallback failed: %v)", apiErr, gerr)
+}
+
+func (g *GitHub) fetchDiffAPI(ctx context.Context, repo string, number int, headSha string, pr *PRInfo) (*Diff, error) {
 	const diffAccept = "application/vnd.github.v3.diff"
 	const limit = 32 << 20
 	var errs []string
@@ -135,6 +169,9 @@ func (g *GitHub) FetchDiff(ctx context.Context, repo string, number int, headSha
 		body, err := g.get(ctx, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, pr.Base.Ref, headSha), diffAccept, limit)
 		if err == nil {
 			return &Diff{Text: string(body), Files: DiffFiles(string(body)), Source: "compare.diff"}, nil
+		}
+		if isRateLimited(err) {
+			return nil, err
 		}
 		errs = append(errs, err.Error())
 	}
@@ -146,6 +183,9 @@ func (g *GitHub) FetchDiff(ctx context.Context, repo string, number int, headSha
 	var he *HTTPError
 	if errors.As(err, &he) && he.Status == http.StatusNotFound {
 		return nil, err // PR does not exist: the files list would 404 too
+	}
+	if isRateLimited(err) {
+		return nil, err // the files endpoint is rate limited too
 	}
 	d, ferr := g.fetchFiles(ctx, repo, number)
 	if ferr == nil {

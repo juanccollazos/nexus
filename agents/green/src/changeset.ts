@@ -65,6 +65,17 @@ export interface IncidentInput {
   [k: string]: unknown;
 }
 
+/** A similar past incident and the patterns it is an instance of (similar_incidents output / context packet). */
+export interface SimilarLink {
+  key: string;
+  score: number;
+  patternKeys: string[];
+}
+/** incident key → similar-incident link. */
+export type IncidentPatternLinks = Map<string, SimilarLink>;
+/** Minimum similarity for a non-related similar incident to donate its pattern. */
+export const REUSE_MIN_SCORE = 0.6;
+
 export interface RunFacts {
   runId: string;
   outcome: 'resolved' | 'unresolved';
@@ -93,6 +104,8 @@ export interface RunFacts {
   merge: { mergeSha: string | null; merged: boolean } | null;
   deploy: { verified: boolean; sha: string | null; url: string | null; verifiedAt: string | null } | null;
   messageIds: string[];
+  /** Similar incidents found by the workflow (similar_incidents node) with their patterns. */
+  similar: SimilarLink[];
 }
 
 export interface BuildResult {
@@ -103,6 +116,8 @@ export interface BuildResult {
   decisionKey: string | null;
   /** Keys of upserts whose only purpose is to make sure a referenced node exists (safe to drop if it does). */
   ensureKeys: string[];
+  /** Existing Pattern keys whose `occurrences` this change set increments (recomputed on VERSION_CONFLICT). */
+  occurrenceKeys: string[];
   lessons: string[];
 }
 
@@ -251,6 +266,16 @@ export function extractFacts(
 
   const outcome: 'resolved' | 'unresolved' = input.outcome === 'resolved' ? 'resolved' : 'unresolved';
 
+  const similarOut = latest.get('similar_incidents')?.output;
+  const similar: SimilarLink[] = (Array.isArray(similarOut?.matches) ? (similarOut.matches as unknown[]) : [])
+    .map((m) => obj(m))
+    .filter((m) => str(m.key))
+    .map((m) => ({
+      key: String(m.key),
+      score: typeof m.score === 'number' && Number.isFinite(m.score) ? m.score : 0,
+      patternKeys: uniq((Array.isArray(m.patterns) ? m.patterns : []).map((x) => str(obj(x).key)).filter((k): k is string => !!k && k.startsWith('pattern:'))),
+    }));
+
   return {
     runId: input.runId,
     outcome,
@@ -272,6 +297,7 @@ export function extractFacts(
     merge,
     deploy,
     messageIds,
+    similar,
   };
 }
 
@@ -283,14 +309,57 @@ export function patternCandidates(known: KnownNodes): KnownNode[] {
   return [...known.values()].filter((n) => n.type === 'Pattern' && n.status === 'active');
 }
 
+/** Links from the run facts (similar_incidents node output). */
+export function similarLinks(facts: Pick<RunFacts, 'similar'>): IncidentPatternLinks {
+  const links: IncidentPatternLinks = new Map();
+  for (const s of facts.similar ?? []) mergeLink(links, s);
+  return links;
+}
+
+export function mergeLink(links: IncidentPatternLinks, s: SimilarLink) {
+  const cur = links.get(s.key);
+  links.set(s.key, cur ? { key: s.key, score: Math.max(cur.score, s.score), patternKeys: uniq([...cur.patternKeys, ...s.patternKeys]) } : { ...s, patternKeys: uniq(s.patternKeys) });
+}
+
+/** Incidents whose patterns may be reused: BLUE's related incidents first, then similar ones with score ≥ 0.6 (best first). */
+export function reuseSourceIncidents(facts: Pick<RunFacts, 'plan' | 'incidentKey'>, links: IncidentPatternLinks): string[] {
+  const related = (facts.plan?.relatedIncidentKeys ?? []).filter((k) => k !== facts.incidentKey);
+  const similar = [...links.values()]
+    .filter((l) => l.score >= REUSE_MIN_SCORE && l.key !== facts.incidentKey)
+    .sort((a, b) => b.score - a.score)
+    .map((l) => l.key);
+  return uniq([...related, ...similar]);
+}
+
+/**
+ * Deterministic pattern reuse: the first active Pattern (known to the Brain) that a related incident — or a similar
+ * incident with score ≥ 0.6 — is an instance of. The new incident is linked to it whatever the LLM proposes.
+ */
+export function existingPatternFor(facts: Pick<RunFacts, 'plan' | 'incidentKey'>, known: KnownNodes, links: IncidentPatternLinks): KnownNode | undefined {
+  for (const inc of reuseSourceIncidents(facts, links)) {
+    for (const pk of links.get(inc)?.patternKeys ?? []) {
+      const n = known.get(pk);
+      if (n && n.type === 'Pattern' && n.status === 'active') return n;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Builds the change set. `known` = Brain nodes found by key; `lookupComplete` = the key lookup succeeded, so a
  * missing key really means "does not exist" (otherwise edges to unverified nodes are included optimistically and
  * the repair step drops them if the Gatekeeper reports UNKNOWN_REF).
  */
-export function buildChangeSet(facts: RunFacts, known: KnownNodes, enrichment: Enrichment | null = null, lookupComplete = true): BuildResult {
+export function buildChangeSet(
+  facts: RunFacts,
+  known: KnownNodes,
+  enrichment: Enrichment | null = null,
+  lookupComplete = true,
+  links: IncidentPatternLinks = similarLinks(facts),
+): BuildResult {
   const ops: ChangeOp[] = [];
   const ensureKeys: string[] = [];
+  const occurrenceKeys: string[] = [];
   const createdKeys = new Set<string>();
   const exists = (key: string) => known.has(key) || createdKeys.has(key);
 
@@ -408,22 +477,44 @@ export function buildChangeSet(facts: RunFacts, known: KnownNodes, enrichment: E
   let patternKey: string | null = null;
   const candidates = patternCandidates(known);
   const p = enrichment?.pattern ?? null;
+  // Count a new occurrence only the first time this incident is recorded (idempotent re-runs).
+  const countOccurrence = (n: KnownNode) => {
+    if (existingIncident || occurrenceKeys.includes(n.key)) return;
+    upsert('Pattern', n.key, n.label, { ...pick(n.properties, ['name', 'description']), occurrences: nextOccurrences(n.properties) });
+    occurrenceKeys.push(n.key);
+  };
   let reuse: KnownNode | undefined = p?.reuseKey ? candidates.find((c) => c.key === p.reuseKey) : undefined;
   if (!reuse && p) reuse = known.get(`pattern:${slugify(p.slug || p.name)}`);
   if (!reuse && !p && facts.plan?.pattern) reuse = known.get(`pattern:${slugify(facts.plan.pattern)}`);
-  if (reuse) {
-    patternKey = reuse.key;
-    // Count a new occurrence only the first time this incident is recorded (idempotent re-runs).
-    if (!existingIncident) {
-      const occ = Number(reuse.properties.occurrences ?? 1);
-      upsert('Pattern', reuse.key, reuse.label, { ...pick(reuse.properties, ['name', 'description']), occurrences: (Number.isFinite(occ) ? occ : 1) + 1 });
+  if (reuse && (reuse.type !== 'Pattern' || reuse.status !== 'active')) reuse = undefined;
+  const existingPattern = existingPatternFor(facts, known, links);
+  if (existingPattern) {
+    // Deterministic: the related/similar incidents' pattern is THE pattern of this incident.
+    patternKey = existingPattern.key;
+    countOccurrence(existingPattern);
+    edge('INSTANCE_OF', incRef, ref('Pattern', existingPattern.key));
+    if (reuse && reuse.key !== existingPattern.key) {
+      countOccurrence(reuse); // the LLM also recognised another existing pattern
+      edge('INSTANCE_OF', incRef, ref('Pattern', reuse.key));
+    } else if (!reuse && p) {
+      // The LLM may still propose a more specific pattern: created and linked to the existing one.
+      const specificKey = `pattern:${slugify(p.slug || p.name)}`;
+      if (specificKey !== existingPattern.key) {
+        upsert('Pattern', specificKey, p.name, { name: p.name, description: p.description || p.name, occurrences: 1, specializes: existingPattern.key });
+        edge('INSTANCE_OF', incRef, ref('Pattern', specificKey));
+        edge('RELATES_TO', ref('Pattern', specificKey), ref('Pattern', existingPattern.key), { relation: 'specializes' });
+      }
     }
+  } else if (reuse) {
+    patternKey = reuse.key;
+    countOccurrence(reuse);
+    edge('INSTANCE_OF', incRef, ref('Pattern', patternKey));
   } else if (p || facts.plan?.pattern) {
     const name = p?.name ?? facts.plan!.pattern!;
     patternKey = `pattern:${slugify(p?.slug || name)}`;
     upsert('Pattern', patternKey, name, { name, description: p?.description ?? facts.plan?.pattern ?? name, occurrences: 1 });
+    edge('INSTANCE_OF', incRef, ref('Pattern', patternKey));
   }
-  if (patternKey) edge('INSTANCE_OF', incRef, ref('Pattern', patternKey));
 
   // --- Decision (structural fixes only)
   let decisionKey: string | null = null;
@@ -445,7 +536,13 @@ export function buildChangeSet(facts: RunFacts, known: KnownNodes, enrichment: E
     ops: ops.slice(0, 200),
     provenance: { source: 'agent', agentId: 'green', runId: facts.runId, evidence, note: 'GREEN knowledge.update' },
   });
-  return { input, incidentKey, solutionKey, patternKey, decisionKey, ensureKeys, lessons };
+  return { input, incidentKey, solutionKey, patternKey, decisionKey, ensureKeys, occurrenceKeys, lessons };
+}
+
+/** occurrences + 1 (missing/invalid counts as 1). */
+export function nextOccurrences(properties: Record<string, unknown>): number {
+  const occ = Number(properties.occurrences ?? 1);
+  return (Number.isFinite(occ) && occ >= 1 ? Math.floor(occ) : 1) + 1;
 }
 
 function pick(o: Record<string, unknown>, keys: string[]) {
@@ -476,15 +573,17 @@ const refKey = (r: unknown): string | null => (r && typeof r === 'object' && 'ke
  *  - UNKNOWN_REF / DUPLICATE / FORBIDDEN / INVALID / SCHEMA at an op ⇒ drop that op;
  *  - CONTRADICTION at a Decision ⇒ drop it (and its edges/supersedes); at an Incident ⇒ mark it unresolved;
  *  - VERSION_CONFLICT at an "ensure" upsert ⇒ drop it (the node exists); at other upserts ⇒ needsVersion
- *    (dropped when `versions` has no entry for the key);
+ *    (dropped when `versions` has no entry for the key); a Pattern occurrence counter (`occurrenceKeys`) is
+ *    recomputed from the freshly read node (`fresh`) so a concurrent increment is not lost;
  *  - MISSING_PROVENANCE ⇒ add the run URI as evidence; other op-less issues are not repairable.
  * Edges referencing nodes that were dropped for a reason other than "already exists" are dropped too.
  */
 export function repairChangeSet(
   input: ChangeSetInput,
   issues: ChangeSetValidationIssue[],
-  opts: { ensureKeys?: string[]; versions?: Map<string, number> } = {},
+  opts: { ensureKeys?: string[]; versions?: Map<string, number>; fresh?: Map<string, KnownNode>; occurrenceKeys?: string[] } = {},
 ): RepairResult {
+  const occurrenceKeys = new Set(opts.occurrenceKeys ?? []);
   const ensure = new Set(opts.ensureKeys ?? []);
   const ops: Array<ChangeOp | null> = structuredClone(input.ops);
   const provenance = structuredClone(input.provenance);
@@ -519,11 +618,14 @@ export function repairChangeSet(
           notes.push(`${op.key} ya existe: solo se referencia`);
           break;
         }
-        const v = opts.versions?.get(op.key);
+        const fresh = opts.fresh?.get(op.key);
+        const v = opts.versions?.get(op.key) ?? fresh?.version;
         if (v !== undefined && v !== op.baseVersion) {
-          ops[issue.opIndex] = { ...op, baseVersion: v };
-          notes.push(`${op.key}: baseVersion actualizado a ${v}`);
-        } else if (opts.versions) {
+          const properties =
+            fresh && occurrenceKeys.has(op.key) ? { ...op.properties, occurrences: nextOccurrences(fresh.properties) } : op.properties;
+          ops[issue.opIndex] = { ...op, baseVersion: v, properties };
+          notes.push(`${op.key}: baseVersion actualizado a ${v}${properties !== op.properties ? ` (occurrences ${String(properties.occurrences)})` : ''}`);
+        } else if (opts.versions || opts.fresh) {
           ops[issue.opIndex] = null;
           notes.push(`descartada actualización de ${op.key} (versión desconocida)`);
         } else needsVersion.push(op.key);
@@ -578,6 +680,8 @@ export function referencedKeys(facts: RunFacts): { keys: string[]; files: string
     'agent:red',
     ...(facts.plan?.relatedIncidentKeys ?? []),
     ...(facts.plan?.pattern ? [`pattern:${slugify(facts.plan.pattern)}`] : []),
+    // patterns of related / sufficiently similar incidents (deterministic reuse needs their version)
+    ...reuseSourceIncidents(facts, similarLinks(facts)).flatMap((k) => (facts.similar ?? []).find((x) => x.key === k)?.patternKeys ?? []),
     ...(facts.deploy?.sha ? [`deployment:${facts.deploy.sha}`] : []),
     ...(facts.qa?.testsAdded ?? []).flatMap((t) => t.cases.map((c) => `testcase:${t.path}#${slugify(c)}`)),
   ];

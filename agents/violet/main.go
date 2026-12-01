@@ -37,6 +37,8 @@ type config struct {
 	LLMTimeout     time.Duration
 	LLMConcurrency int
 	GitHubAPI      string
+	GitRemote      string
+	Effort         string
 	CardPath       string
 }
 
@@ -66,7 +68,10 @@ func loadConfig() config {
 		LLMTimeout:     time.Duration(envInt("NEXUS_LLM_TIMEOUT_SEC", 300)) * time.Second,
 		LLMConcurrency: envInt("NEXUS_LLM_MAX_CONCURRENCY", 3),
 		GitHubAPI:      env("GITHUB_API_URL", "https://api.github.com"),
-		CardPath:       env("VIOLET_CARD_PATH", ""),
+		// Anonymous git fallback when the REST API is rate limited or down.
+		GitRemote: env("NEXUS_GIT_REMOTE_BASE", "https://github.com"),
+		Effort:    llm.ValidEffort(env("NEXUS_LLM_EFFORT", "")),
+		CardPath:  env("VIOLET_CARD_PATH", ""),
 	}
 	c.AgentURL = env("AGENT_URL", "http://localhost:"+c.Port)
 	return c
@@ -106,11 +111,13 @@ func run(log *slog.Logger) error {
 	tasksCtx, cancelTasks := context.WithCancel(context.Background())
 	defer cancelTasks()
 
+	gh := review.NewGitHub(cfg.GitHubAPI)
+	gh.GitRemote = strings.TrimRight(cfg.GitRemote, "/")
 	reviewer := &review.Reviewer{
-		GitHub: review.NewGitHub(cfg.GitHubAPI),
+		GitHub: gh,
 		LLM: llm.New(llm.Config{
 			Bin: cfg.ClaudeBin, Model: cfg.Model, Timeout: cfg.LLMTimeout,
-			MaxConcurrency: cfg.LLMConcurrency, AgentID: cfg.AgentID,
+			MaxConcurrency: cfg.LLMConcurrency, AgentID: cfg.AgentID, Effort: cfg.Effort,
 		}),
 		Log:         log.With("skill", review.SkillID),
 		MaxAttempts: 2,
@@ -132,7 +139,7 @@ func run(log *slog.Logger) error {
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpSrv.Serve(ln) }()
 	log.Info("VIOLET listening", "addr", ln.Addr().String(), "card", cardPath, "a2a", cfg.AgentURL+"/a2a",
-		"llm", cfg.ClaudeBin, "model", cfg.Model)
+		"llm", cfg.ClaudeBin, "model", cfg.Model, "effort", cfg.Effort, "gitFallback", gh.GitRemote)
 
 	core := &nexus.Client{
 		NexusURL: cfg.NexusURL, AgentID: cfg.AgentID, AgentURL: cfg.AgentURL, Token: cfg.Token,
