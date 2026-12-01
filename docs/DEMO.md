@@ -43,17 +43,20 @@ Comprobaciones:
 | 3 | El workflow arranca solo: `triage` → `reproduce` y `similar_incidents` **en paralelo** → BLUE. | **Workflow** (DAG en vivo) |
 | 4 | Clic en BLUE → pestaña **Contexto**: ContextPacket con los tipos de nodo permitidos para BLUE, reglas de negocio y digest. Pestaña **Salida**: plan v1 (*parche*). | Drawer del nodo |
 | 5 | RED abre el **PR** con el parche mínimo del simulacro y YELLOW genera pruebas de regresión. | GitHub PR + **Comunicaciones** |
-| 6 | **YELLOW rechaza** (p. ej. 5/27 pruebas fallan) → arco ámbar *«QA falla → reanalizar · iter 2/3»* y mensaje `qa.report` YELLOW → BLUE. | Workflow + Comunicaciones |
-| 7 | BLUE reformula (**plan v2, estructural**), RED actualiza el **mismo PR** y YELLOW aprueba (p. ej. 80/80), con status `nexus/qa` en el SHA final. | Workflow |
+| 6 | **YELLOW rechaza** (p. ej. 4/25 pruebas fallan) → arco ámbar *«QA falla → reanalizar · iter 2/3»* y mensaje `qa.report` YELLOW → BLUE. VIOLET suele dar **WARN** y señala que el fix está *hard-codeado* al valor reportado: buen punto para comentar, porque WARN no bloquea y solo `fail` lo haría. | Workflow + Comunicaciones |
+| 7 | BLUE **reformula el plan** con el informe de QA (v2, más completo: resolución de cupones en un único punto), RED actualiza el **mismo PR** y YELLOW aprueba (p. ej. 30/30), con status `nexus/qa` en el SHA final. *La etiqueta «parche/estructural» de este v2 varía entre ejecuciones (LLM). La estrategia estructural garantizada es la de B2, que la fuerza la recurrencia.* | Workflow |
 | 8 | Subworkflow **Release protegido**: el gate `merge.authorize` emite un token de un solo uso ligado al SHA aprobado → RED hace merge → `verify_deploy` espera a que producción sirva ese SHA y repite la petición del incidente (ahora 200). | Workflow, GitHub, app |
 | 9 | GREEN registra el incidente, la causa raíz, la solución, las pruebas, la decisión y el patrón (≈ +24 nodos). Los nodos nuevos pulsan. | **Company Brain** → timeline de change sets |
 | 10 | Dispara **B2 · cantidad "2,5"** (mismo componente). `similar_incidents` encuentra B1 y BLUE propone desde la iteración 1 una **solución estructural recurrente** que cita el incidente previo. VIOLET (Go) revisa en paralelo con YELLOW. | Workflow (v2), Salida de BLUE (`recurrence`, `knowledgeUsed`) |
 | — | **Ejecuciones**: historial, *scrubber* para reproducir el run evento a evento, mensajes, aprobaciones y cambios al Brain. | **Ejecuciones** |
 
-Tiempos y costes observados en el ensayo del 01-12-2026:
-- **B1 con caos:** 2 iteraciones, 297 s, US$0,73 de LLM.
-- **B2:** 1 iteración, 188 s, US$0,48.
-- Cada llamada al LLM tarda entre 15 y 40 s y el deploy de Vercel unos 30 s.
+Tiempos y costes observados (simulacro del 01-12-2026, workflow v2 con VIOLET y deploy nativo de Vercel por Git):
+- **B1 con caos:** 2 iteraciones, ≈ 4 min (237 s), US$0,62 de LLM, 41 mensajes.
+- **B2:** 1 iteración, ≈ 2 min 15 s (135 s), US$0,32, 27 mensajes.
+- Cada análisis de BLUE tarda ~30–40 s, YELLOW ~40–70 s, VIOLET ~10 s y el deploy de Vercel ~22 s.
+- **Duración total del guion:** unos 7 minutos de ejecución autónoma, más la narración.
+
+> ⚠️ **Durante la demo**, cualquier petición que falle contra la app (incluidos `curl` o recargas del panel) **dispara un incidente real** y un workflow. Si se dispara uno no deseado, cancélalo con **Cancelar** en la vista Workflow (o `POST /api/runs/<id>/cancel`).
 
 ## 3. Criterios de éxito → evidencia
 
