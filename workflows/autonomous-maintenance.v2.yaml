@@ -73,6 +73,8 @@ nodes:
       iteration: "{{ run.iteration }}"
       feedback: "{{ loop.feedback }}"
       previousPlan: "{{ loop.previous.analyze.output.plan }}"
+      # VIOLET's review of the previous iteration (BLUE uses it when its verdict was "fail").
+      securityFeedback: "{{ loop.previous.security.output }}"
 
   - id: implement
     kind: agent

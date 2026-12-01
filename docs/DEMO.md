@@ -38,13 +38,13 @@ Comprobaciones:
 
 | # | Acción | Dónde mirarlo |
 |---|---|---|
-| 1 | Activa **«Simulacro de caos en el próximo incidente»** (barra superior). | — |
+| 1 | Activa el **simulacro de caos**: interruptor de la barra superior, o el que está dentro del menú **«Disparar incidente»** (el botón muestra una llama 🔥 mientras está armado; la vista Workflow en espera dice «Próximo incidente: con simulacro de caos»). | — |
 | 2 | En la app, panel **«Incidentes controlados»** → **B1 · cupón NOEXISTE**. La respuesta muestra el `incidentId` y «NEXUS recibió el incidente». *(Alternativa: «Disparar incidente» en la UI, o `pnpm demo:trigger b1`.)* | App |
-| 3 | El workflow arranca solo: `triage` → `reproduce` y `similar_incidents` **en paralelo** → BLUE. | **Workflow** (DAG en vivo) |
+| 3 | El workflow arranca solo (aviso «Nuevo incidente → ejecución iniciada · CAOS ACTIVO»): `triage` → `reproduce` y `similar_incidents` **en paralelo** → BLUE. El panel **«En curso»** (arriba a la izquierda) dice en texto grande qué agente trabaja y qué hace; clic en un paso para hacer zoom y abrir su detalle. | **Workflow** (DAG en vivo) |
 | 4 | Clic en BLUE → pestaña **Contexto**: ContextPacket con los tipos de nodo permitidos para BLUE, reglas de negocio y digest. Pestaña **Salida**: plan v1 (*parche*). | Drawer del nodo |
 | 5 | RED abre el **PR** con el parche mínimo del simulacro y YELLOW genera pruebas de regresión. | GitHub PR + **Comunicaciones** |
 | 6 | **YELLOW rechaza** (p. ej. 4/25 pruebas fallan) → arco ámbar *«QA falla → reanalizar · iter 2/3»* y mensaje `qa.report` YELLOW → BLUE. VIOLET suele dar **WARN** y señala que el fix está *hard-codeado* al valor reportado: buen punto para comentar, porque WARN no bloquea y solo `fail` lo haría. | Workflow + Comunicaciones |
-| 7 | BLUE **reformula el plan** con el informe de QA (v2, más completo: resolución de cupones en un único punto), RED actualiza el **mismo PR** y YELLOW aprueba (p. ej. 30/30), con status `nexus/qa` en el SHA final. *La etiqueta «parche/estructural» de este v2 varía entre ejecuciones (LLM). La estrategia estructural garantizada es la de B2, que la fuerza la recurrencia.* | Workflow |
+| 7 | BLUE **reformula el plan** con el informe de QA (v2, más completo: resolución de cupones en un único punto), RED actualiza el **mismo PR** y YELLOW aprueba (p. ej. 30/30), con status `nexus/qa` en el SHA final. La estrategia la fija una regla: sin recurrencia → *parche*; con recurrencia (B2) → *estructural*. | Workflow |
 | 8 | Subworkflow **Release protegido**: el gate `merge.authorize` emite un token de un solo uso ligado al SHA aprobado → RED hace merge → `verify_deploy` espera a que producción sirva ese SHA y repite la petición del incidente (ahora 200). | Workflow, GitHub, app |
 | 9 | GREEN registra el incidente, la causa raíz, la solución, las pruebas, la decisión y el patrón (≈ +24 nodos). Los nodos nuevos pulsan. | **Company Brain** → timeline de change sets |
 | 10 | Dispara **B2 · cantidad "2,5"** (mismo componente). `similar_incidents` encuentra B1 y BLUE propone desde la iteración 1 una **solución estructural recurrente** que cita el incidente previo. VIOLET (Go) revisa en paralelo con YELLOW. | Workflow (v2), Salida de BLUE (`recurrence`, `knowledgeUsed`) |
@@ -73,6 +73,8 @@ Tiempos y costes observados (simulacro del 01-12-2026, workflow v2 con VIOLET y 
 ## 4. Si algo falla
 
 - **Un nodo de agente en «Esperando respuesta»:** `claude-tarea` está en cola por cupo (máximo 10 min). Mira la línea del agente en la terminal de `pnpm dev`.
+- **Falta un agente (p. ej. VIOLET caído):** el nodo falla con `NO_AGENT` a los 60 s, y los incidentes siguientes se disparan automáticamente con la versión v1 del workflow (sin VIOLET).
+- **El túnel público** solo expone la ingesta de incidentes y `/api/health`; la UI y el resto de la API solo responden en local.
 - **BLUE/RED fallan con `LLM_INVALID_OUTPUT`:** reintentan solos (retry 1). El mensaje incluye el `subtype` de la CLI. Si se repite, sube `NEXUS_LLM_MAX_TURNS` (por defecto 4).
 - **La app responde `reported:false`:** el túnel no está activo (`pnpm tunnel`) o NEXUS está caído. La app ofrece el relay desde el navegador (`?nexus=<url>`).
 - **`verify_deploy` no termina:** no hay auto-deploy activo (paso 0.2 o `pnpm demo:autodeploy`).

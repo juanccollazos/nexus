@@ -45,6 +45,7 @@ nodes:
     name: Verificar despliegue
     description: Espera a que producción sirva el SHA del merge (/api/version) y repite la petición del incidente.
     uses: deploy.verify
+    retry: { max: 1, backoffSec: 10 }
     timeoutSec: 900
     input:
       baseUrl: "{{ inputs.baseUrl }}"

@@ -44,6 +44,12 @@ Data dir `.nexus-data/` (gitignored): `nexus.db` (core), `brain.db` (brain), `wo
   `mergeToken`, `secret` or `authorization` (replace with `"•••"`) in node inputs/outputs, events and run records.
   The engine keeps the raw values internally for template evaluation.
 - Effective permissions = card `permissions` ∩ `config/policies.yaml` grant (`default` grant if the agent is not listed).
+- **Tunnel guard:** a request whose Host is not loopback or that carries `X-Forwarded-*` / `ngrok-*` headers is *public*;
+  public requests may only reach `POST /api/incidents` (+ its CORS preflight) and `GET /api/health` (403 otherwise;
+  opt-out `NEXUS_PUBLIC_API=1`). Ingest accepts only `source.repo` in `NEXUS_ALLOWED_REPOS` (default `DEMO_REPO`).
+  Agent cards are fetched only from loopback URLs unless `NEXUS_ALLOW_REMOTE_AGENTS=1`.
+- `bus:send` is enforced both on `POST /api/bus/send` and on `TaskResult.messages` (denied messages are stored as
+  `failed` / `PERMISSION_DENIED` and never delivered).
 
 ## 3. Agent Registry
 
@@ -54,7 +60,9 @@ Data dir `.nexus-data/` (gitignored): `nexus.db` (core), `brain.db` (brain), `wo
 3. Heartbeat: `POST /api/agents/:id/heartbeat {status, resources}` every 10 s. No heartbeat for 30 s ⇒ `offline`.
 4. Skill resolution: a node with `skill: X` (optionally `agent: id`) is executed by an **online** agent whose
    `profile.capabilities` contains X. None available ⇒ node `waiting` with progress "Sin agente disponible para X"
-   until it appears or the node times out. **Core must contain zero agent-specific logic** — adding VIOLET must not
+   for `NEXUS_AGENT_WAIT_SEC` (default 60), then fails with non-retryable `NO_AGENT`. Incident auto-trigger picks the
+   highest workflow version whose skills (incl. subworkflows) all have an online provider (a `triggerVersions` pin wins).
+   **Core must contain zero agent-specific logic** — adding VIOLET must not
    require touching `apps/core`.
 
 ## 4. A2A wire (see `contracts/src/a2a.ts`)
@@ -155,10 +163,10 @@ All connectors are pure functions of their input (+ brain/http access). They mus
 | `uses` | Input | Output | Notes |
 |---|---|---|---|
 | `incident.triage` | `{incident: IncidentView}` | `{incidentId, incidentKey:"incident:<id>", title, signature, signatureText, components[], files[], repo, baseUrl, request, error{name,message,stack}, severity, occurredAt, commitSha}` | Parse stack frames → repo-relative paths (strip `/var/task/`, ignore `node_modules`/`node:` frames, map `.js`→`.ts` when a `File` node `file:<path>.ts` exists). Components via Brain: `File` ←`CONTAINS`— `Component`. `signatureText = "<ErrorName>|<normalized message>|<top repo frame file>#<function>"` (lowercase, numbers/quoted literals → `#`); `signature = "sig_" + sha1(signatureText)[0..12]`. |
-| `http.replay` | `{baseUrl, request{method,path,query?,body?}, expect:'failure'\|'success'}` | `{reproduced, status, bodyExcerpt, durationMs, error?}` | `reproduced` = status ≥ 500 when expect=failure (status < 500 when success). Never throws for HTTP/network errors (returns them). 15 s timeout. |
-| `brain.similar_incidents` | `{signature, components[], text, excludeKeys[]}` | `{matches:[{key,title,score,reason,solutions:[{key,label}],patterns:[{key,label}]}], count, recurring}` | `recurring = count ≥ 1`. Delegates to `BrainService.findSimilarIncidents`. |
+| `http.replay` | `{baseUrl, request{method,path,query?,body?}, expect:'failure'\|'success'}` | `{reproduced, status, bodyExcerpt, durationMs, error?}` | `reproduced` = status ≥ 500 when expect=failure (status < 500 when success). Never throws for HTTP/network errors (returns them). 15 s timeout. The replay is recorded in a 60 s ledger so the app's echo report of the same request does not count as a new occurrence. |
+| `brain.similar_incidents` | `{signature, components[], text, excludeKeys[]}` | `{matches:[{key,title,score,reason,solutions:[{key,label}],patterns:[{key,label}]}], count, recurring}` | Delegates to `BrainService.findSimilarIncidents` (text search ignores the trailing ` — METHOD /path`). Matches < 0.3 are dropped; `recurring` = some match ≥ 0.5 (same signature 1.0, same component 0.6). |
 | `scope.check` | `{allowed[], expected[], changed[], justified[{file,justification}], alwaysAllowed[] (prefixes)}` | `{ok, checked, outOfScope:[{file, justified, justification}]}` | `ok` = every changed file ∈ allowed ∪ expected, or starts with an alwaysAllowed prefix, or is justified. |
-| `deploy.verify` | `{baseUrl, expectedSha, replay}` | `{verified, deployedSha, url, waitedMs, replay:{status, ok, bodyExcerpt}}` | Poll `GET ${baseUrl}/api/version` every 5 s until `sha` equals/starts with `expectedSha` (node timeout bounds it). Then replay the incident request: must be < 500, else fail with `"Fix not effective in production"` (retryable:false). |
+| `deploy.verify` | `{baseUrl, expectedSha, replay}` | `{verified, deployedSha, url, waitedMs, replay:{status, ok, bodyExcerpt}}` | Poll `GET ${baseUrl}/api/version` every 5 s until `sha` equals/starts with `expectedSha` (node timeout bounds it). Then replay the incident request (up to 3 retries on status 0/502/503/504, 3 s apart): must be < 500, else fail with `"Fix not effective in production"` (retryable:false). |
 
 | `gate` | Input | Output |
 |---|---|---|
@@ -197,7 +205,7 @@ Pattern `pattern:<slug>`, TestCase `testcase:<path>#<slug>`, Deployment `deploym
 <NEXUS_CLAUDE_BIN> [if claude-tarea: "nexus:<agent>:<purpose>" --tipo nexus --estimado 1 --]
   -p --output-format json --json-schema '<z.toJSONSchema(schema)>' --model <NEXUS_LLM_MODEL>
   --system-prompt '<system>' --tools "" --setting-sources "" --strict-mcp-config
-  --disable-slash-commands --no-session-persistence --max-turns 1
+  --disable-slash-commands --no-session-persistence --max-turns <NEXUS_LLM_MAX_TURNS, default 4> [--effort <NEXUS_LLM_EFFORT>]
 stdin = prompt (then close) · cwd = fresh temp dir · detached process group (kill group on timeout)
 env += CLAUDE_RESERVAS_AGENTE, CLAUDE_RESERVAS_ESPERA_MAX_MIN
 ```

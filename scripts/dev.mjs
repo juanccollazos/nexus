@@ -75,7 +75,7 @@ const shared = {
   DEMO_APP_URL: env.DEMO_APP_URL,
 };
 const llmEnv = Object.fromEntries(
-  ['NEXUS_CLAUDE_BIN', 'NEXUS_LLM_MODEL', 'NEXUS_LLM_MAX_CONCURRENCY', 'NEXUS_LLM_TIMEOUT_SEC', 'ANTHROPIC_API_KEY', 'XDG_CONFIG_HOME']
+  ['NEXUS_CLAUDE_BIN', 'NEXUS_LLM_MODEL', 'NEXUS_LLM_MAX_CONCURRENCY', 'NEXUS_LLM_TIMEOUT_SEC', 'NEXUS_LLM_MAX_TURNS', 'NEXUS_LLM_EFFORT', 'ANTHROPIC_API_KEY', 'XDG_CONFIG_HOME']
     .filter((k) => env[k])
     .map((k) => [k, env[k]]),
 );
@@ -130,6 +130,10 @@ if (wanted('core')) {
     NEXUS_MASTER_SECRET: env.NEXUS_MASTER_SECRET,
     NEXUS_INGEST_TOKEN: env.NEXUS_INGEST_TOKEN,
     GITHUB_TOKEN: env.GITHUB_TOKEN ?? '',
+    // Optional hardening knobs (see .env.example).
+    ...Object.fromEntries(
+      ['NEXUS_PUBLIC_API', 'NEXUS_ALLOWED_REPOS', 'NEXUS_ALLOW_REMOTE_AGENTS', 'NEXUS_AGENT_WAIT_SEC'].filter((k) => env[k]).map((k) => [k, env[k]]),
+    ),
   });
 }
 
