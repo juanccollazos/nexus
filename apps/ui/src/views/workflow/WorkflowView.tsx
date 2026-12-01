@@ -1,8 +1,8 @@
 /** Workflow view (protagonist): live DAG of the selected run (auto-follows new runs) or the workflow definition. */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { ChevronDown, Crosshair, ExternalLink, Flame, GitBranch, Loader, Radio, RotateCcw, Square, Workflow as WorkflowIcon } from 'lucide-react';
-import type { RunSummary } from '@nexus/contracts';
+import type { RunDetail, RunSummary } from '@nexus/contracts';
 import { api } from '../../lib/api';
 import { elapsedMs, fmtAgo, fmtCost, fmtDuration } from '../../lib/format';
 import { OUTCOME_META, runStatusMeta } from '../../lib/meta';
@@ -10,18 +10,22 @@ import { navigate } from '../../lib/router';
 import { actions, sortedRootRuns, useNexus } from '../../store/store';
 import { ensureRun } from '../../store/live';
 import { Button, Chip, Empty, Meter, StatusPill, useNow } from '../../components/ui';
+import { ChaosRow } from '../../components/chaos';
+import { RunToast } from '../../components/RunToast';
 import WorkflowCanvas from './WorkflowCanvas';
 import { NodeDrawer } from './NodeDrawer';
 import { EventTicker } from './EventTicker';
+import { loadElk } from './layout';
 
 const EMPTY: never[] = [];
+
+// The Workflow view is the landing view: start fetching the (code-split) ELK chunk while hydrating.
+void loadElk().catch(() => undefined);
 
 export default function WorkflowView({ routeRunId }: { routeRunId: string | null }) {
   const selectedRunId = useNexus((s) => s.selectedRunId);
   const hydrated = useNexus((s) => s.hydrated);
   const detail = useNexus((s) => (s.selectedRunId ? s.runDetails[s.selectedRunId] : undefined));
-  const runEvents = useNexus((s) => (s.selectedRunId ? (s.runEvents[s.selectedRunId] ?? EMPTY) : EMPTY));
-  const globalEvents = useNexus((s) => s.events);
   const loop = useNexus((s) => (s.selectedRunId ? s.loops[s.selectedRunId] : undefined));
   const gates = useNexus((s) => (s.selectedRunId ? s.gates[s.selectedRunId] : undefined));
   // deep link: /workflow/<runId>?node=<nodeId> opens the node drawer
@@ -41,6 +45,12 @@ export default function WorkflowView({ routeRunId }: { routeRunId: string | null
     prevRun.current = selectedRunId;
   }, [selectedRunId]);
 
+  const closeDrawer = useCallback(() => setSelectedNode(null), []);
+  const graphNodes = detail?.graph.nodes;
+  const selectFromTicker = useCallback((id: string) => {
+    if (graphNodes?.some((n) => n.id === id)) setSelectedNode(id);
+  }, [graphNodes]);
+
   return (
     <div className="flex h-full flex-col">
       {selectedRunId ? <RunHeader runId={selectedRunId} /> : <DefinitionHeaderPlaceholder />}
@@ -55,9 +65,11 @@ export default function WorkflowView({ routeRunId }: { routeRunId: string | null
               gates={gates}
               selectedNodeId={selectedNode}
               onSelectNode={setSelectedNode}
+              activeOverlay
+              fitKey={detail.run.id}
             />
             <LoopBanner />
-            {selectedNode && <NodeDrawer detail={detail} nodeId={selectedNode} onClose={() => setSelectedNode(null)} runEvents={runEvents} />}
+            {selectedNode && <RunNodeDrawer detail={detail} nodeId={selectedNode} onClose={closeDrawer} />}
           </>
         ) : selectedRunId ? (
           <div className="flex h-full items-center justify-center text-fg-subtle">
@@ -70,10 +82,18 @@ export default function WorkflowView({ routeRunId }: { routeRunId: string | null
             <Loader className="animate-spin" size={18} />
           </div>
         )}
+        {/* new-run toast: bottom-right, left of the zoom controls (or of the node drawer when it is open) */}
+        <RunToast className="absolute bottom-3" style={{ right: selectedNode ? 'calc(min(500px, 50%) + 12px)' : 56 }} />
       </div>
-      <EventTicker events={selectedRunId ? runEvents : globalEvents} onSelectNode={(id) => detail?.graph.nodes.some((n) => n.id === id) && setSelectedNode(id)} />
+      <EventTicker runId={selectedRunId} onSelectNode={selectFromTicker} />
     </div>
   );
+}
+
+/** Subscribes to the run's event history here (not in WorkflowView) so events only re-render the drawer. */
+function RunNodeDrawer({ detail, nodeId, onClose }: { detail: RunDetail; nodeId: string; onClose: () => void }) {
+  const runEvents = useNexus((s) => s.runEvents[detail.run.id] ?? EMPTY);
+  return <NodeDrawer detail={detail} nodeId={nodeId} onClose={onClose} runEvents={runEvents} />;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -117,10 +137,10 @@ function RunPicker({ current }: { current: RunSummary | undefined }) {
     return () => document.removeEventListener('mousedown', h);
   }, [open]);
   return (
-    <div ref={ref} className="relative flex items-center gap-1.5">
+    <div ref={ref} className="relative flex shrink-0 items-center gap-1.5">
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex items-center gap-1.5 rounded-lg border border-line bg-surface-1 px-2 py-1 text-xs text-fg-muted hover:border-line-strong hover:text-fg"
+        className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface-1 px-2 py-1 text-xs text-fg-muted hover:border-line-strong hover:text-fg"
       >
         <GitBranch size={13} />
         Ejecución
@@ -132,7 +152,7 @@ function RunPicker({ current }: { current: RunSummary | undefined }) {
           if (!follow) navigate('/workflow');
         }}
         className={clsx(
-          'flex items-center gap-1 rounded-lg border px-2 py-1 text-xs',
+          'flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1 text-xs',
           follow ? 'border-accent/50 bg-accent/10 text-accent' : 'border-line bg-surface-1 text-fg-subtle hover:text-fg',
         )}
         title="Seguir automáticamente la ejecución más reciente"
@@ -193,8 +213,8 @@ function RunHeader({ runId }: { runId: string }) {
   const summary = useNexus((s) => s.runs[runId]);
   const run = detail?.run ?? summary;
   const live = run?.status === 'running' || run?.status === 'pending';
-  const now = useNow(1000, live);
-  const [cancelling, setCancelling] = useState(false);
+  // keeps ticking after the run ends so «hace X» stays current (slower when nothing else is live)
+  const now = useNow(live ? 1000 : 5000);
   if (!run)
     return (
       <div className="flex h-[58px] items-center gap-3 border-b border-line px-4">
@@ -212,9 +232,14 @@ function RunHeader({ runId }: { runId: string }) {
       <RunPicker current={run} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
-          <span className="truncate text-[14px] font-semibold text-fg">{run.title || run.workflowName}</span>
-          <Chip color="#818cf8" mono>
-            {run.workflowId}@v{run.workflowVersion}
+          <span className="min-w-0 truncate text-[14px] font-semibold text-fg" title={run.title || run.workflowName}>
+            {run.title || run.workflowName}
+          </span>
+          <Chip color="#818cf8" mono title={`${run.workflowId}@v${run.workflowVersion}`} className="shrink-0">
+            {/* narrow screens: just «vN» so the run title stays readable (full id in the tooltip) */}
+            <span>
+              <span className="hidden min-[1500px]:inline">{run.workflowId}@</span>v{run.workflowVersion}
+            </span>
           </Chip>
           <StatusPill status={live ? 'running' : run.status === 'completed' ? 'completed' : run.status === 'failed' ? 'failed' : 'cancelled'} label={m.label} color={m.color} />
           {outcome && <Chip color={outcome.color}>{outcome.label}</Chip>}
@@ -230,12 +255,14 @@ function RunHeader({ runId }: { runId: string }) {
             </Chip>
           )}
         </div>
-        <div className="mt-0.5 flex items-center gap-2 font-mono text-[10.5px] text-fg-subtle">
-          <span>{run.id}</span>
+        <div className="mt-0.5 flex min-w-0 items-center gap-2 overflow-hidden whitespace-nowrap font-mono text-[10.5px] text-fg-subtle">
+          <span className="min-w-0 truncate" title={run.id}>
+            {run.id}
+          </span>
           <span>·</span>
-          <span>{run.trigger.kind === 'event' ? `disparado por ${run.trigger.event}` : run.trigger.kind === 'manual' ? 'manual' : 'subworkflow'}</span>
+          <span className="min-w-0 truncate">{run.trigger.kind === 'event' ? `disparado por ${run.trigger.event}` : run.trigger.kind === 'manual' ? 'manual' : 'subworkflow'}</span>
           <span>·</span>
-          <span>{fmtAgo(run.createdAt, now)}</span>
+          <span className="shrink-0">{fmtAgo(run.createdAt, now)}</span>
         </div>
       </div>
       <div className="flex items-center gap-5">
@@ -254,24 +281,60 @@ function RunHeader({ runId }: { runId: string }) {
         <Button variant="outline" onClick={() => navigate(`/runs/${run.id}`)} title="Detalle, replay y auditoría">
           <ExternalLink size={12} /> Detalle
         </Button>
-        {live && (
-          <Button
-            variant="ghost"
-            disabled={cancelling}
-            onClick={async () => {
-              setCancelling(true);
-              try {
-                await api.cancelRun(run.id);
-              } finally {
-                setCancelling(false);
-              }
-            }}
-            title="Cancelar ejecución"
-          >
-            <Square size={12} /> Cancelar
-          </Button>
-        )}
+        {live && <CancelRunButton key={run.id} runId={run.id} />}
       </div>
+    </div>
+  );
+}
+
+/** Two-step cancel («¿Cancelar ejecución?» Sí / No) so a stray click during the demo cannot kill the run. */
+function CancelRunButton({ runId }: { runId: string }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (!confirming || busy) return;
+    const t = setTimeout(() => setConfirming(false), 6000); // forgets the question if left unanswered
+    return () => clearTimeout(t);
+  }, [confirming, busy]);
+  if (!confirming)
+    return (
+      <Button
+        variant="ghost"
+        onClick={() => {
+          setErr(null);
+          setConfirming(true);
+        }}
+        title={err ?? 'Cancelar ejecución'}
+        className={err ? 'text-red-300' : undefined}
+      >
+        <Square size={12} /> Cancelar
+      </Button>
+    );
+  return (
+    <div className="flex shrink-0 animate-fade-in items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/10 py-0.5 pl-2.5 pr-0.5" role="group" aria-label="Confirmar cancelación">
+      <span className="whitespace-nowrap text-xs font-medium text-red-200">¿Cancelar ejecución?</span>
+      <Button
+        variant="danger"
+        className="px-2 py-1"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            await api.cancelRun(runId);
+          } catch (e) {
+            setErr(`No se pudo cancelar: ${(e as Error).message}`);
+          } finally {
+            setBusy(false);
+            setConfirming(false);
+          }
+        }}
+      >
+        {busy && <Loader size={11} className="animate-spin" />}Sí
+      </Button>
+      <Button variant="ghost" className="px-2 py-1" disabled={busy} onClick={() => setConfirming(false)} title="No cancelar">
+        No
+      </Button>
     </div>
   );
 }
@@ -322,9 +385,8 @@ function DefinitionHeaderPlaceholder() {
           </button>
         ))}
       </div>
-      <span className="truncate text-xs text-fg-subtle">{wf?.description}</span>
-      <span className="ml-auto flex items-center gap-1.5 text-xs text-fg-subtle">
-        <Radio size={12} className="text-accent" /> La próxima ejecución aparecerá aquí en vivo
+      <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle" title={wf?.description}>
+        {wf?.description}
       </span>
     </div>
   );
@@ -371,7 +433,25 @@ function DefinitionCanvas() {
   return (
     <>
       <WorkflowCanvas graph={view.graph} nodes={null} selectedNodeId={selected} onSelectNode={setSelected} />
+      <WaitingCard />
       {selected && <NodeDrawer detail={fakeDetail} nodeId={selected} onClose={() => setSelected(null)} runEvents={EMPTY} />}
     </>
+  );
+}
+
+/** Waiting state (no run selected): what happens next + the chaos switch for the next incident. */
+function WaitingCard() {
+  const follow = useNexus((s) => s.followLatest);
+  return (
+    <div className="absolute left-3 top-3 z-10 w-[316px] max-w-[calc(100%-24px)] animate-fade-in rounded-xl border border-line bg-surface-1/92 p-3 shadow-[0_12px_32px_-12px_rgba(0,0,0,0.8)] backdrop-blur">
+      <div className="flex items-center gap-2 text-[13px] font-semibold text-fg">
+        <Radio size={14} className="shrink-0 animate-pulse-soft text-accent" />
+        {follow ? 'Esperando el próximo incidente' : 'Vista de definición'}
+      </div>
+      <div className="mt-0.5 text-[12px] leading-snug text-fg-subtle">
+        {follow ? 'La próxima ejecución aparecerá aquí en vivo.' : 'Activa «Seguir última» para ver la próxima ejecución en vivo.'}
+      </div>
+      <ChaosRow label="next" className="mt-2.5" />
+    </div>
   );
 }

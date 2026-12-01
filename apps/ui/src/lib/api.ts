@@ -72,7 +72,8 @@ async function request<T>(method: string, path: string, query?: Query, body?: un
 const enc = encodeURIComponent;
 
 export const api = {
-  health: () => request<{ ok: boolean }>('GET', '/api/health'),
+  /** `lastEventSeq` = seq of the newest persisted event (resume cursor for /api/stream?after=). */
+  health: () => request<{ ok: boolean; lastEventSeq?: number }>('GET', '/api/health'),
   // registry
   listAgents: () => request<AgentView[]>('GET', '/api/agents'),
   getAgent: (id: string) => request<AgentView>('GET', `/api/agents/${enc(id)}`),

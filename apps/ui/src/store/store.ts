@@ -82,6 +82,8 @@ export interface NexusState {
   followLatest: boolean;
   /** Message pulses (for network animation). */
   messagePulse: { id: string; at: number } | null;
+  /** Last root run created live (drives the «nueva ejecución» toast). */
+  runToast: { runId: string; at: number } | null;
 }
 
 export const useNexus = create<NexusState>(() => ({
@@ -111,10 +113,14 @@ export const useNexus = create<NexusState>(() => ({
   selectedRunId: null,
   followLatest: true,
   messagePulse: null,
+  runToast: null,
 }));
 
 const set = useNexus.setState;
 const get = useNexus.getState;
+
+// dev-only handle for debugging / visual QA scripts (stripped from production builds)
+if (import.meta.env.DEV) (window as unknown as { __nexus: unknown }).__nexus = { useNexus, sortedRootRuns: (r: Record<string, RunSummary>) => sortedRootRuns(r) };
 
 const GLOBAL_EVENTS_CAP = 400;
 const RUN_EVENTS_CAP = 3000;
@@ -216,23 +222,67 @@ function upsertNode(detail: RunDetail, node: NodeRunView): RunDetail {
 // ---------------------------------------------------------------------------------------------
 const seenSeqs = new Set<number>();
 
+/**
+ * Append `adds` to an event list, skipping seqs already present (REST history and the SSE replay
+ * after `?after=` overlap) and keeping the newest `cap` entries.
+ */
+function appendDedup(list: NexusEvent[], adds: NexusEvent[], cap: number): NexusEvent[] {
+  if (!adds.length) return list;
+  let minSeq = Infinity;
+  for (const a of adds) if (a.seq < minSeq) minSeq = a.seq;
+  // lists are (nearly) seq-ordered: only the tail can overlap with the new events
+  const present = new Set<number>();
+  for (let i = list.length - 1; i >= 0 && list[i].seq >= minSeq; i--) present.add(list[i].seq);
+  const fresh = present.size ? adds.filter((a) => !present.has(a.seq)) : adds;
+  if (!fresh.length) return list;
+  const out = list.concat(fresh);
+  return out.length > cap ? out.slice(out.length - cap) : out;
+}
+
+/**
+ * Applies a batch of stream events in ONE store update (live.ts queues SSE frames per animation frame).
+ * Each event is reduced against the state produced by the previous ones.
+ */
 export function applyEvents(evs: NexusEvent[]) {
-  for (const ev of evs) applyEvent(ev);
+  if (!evs.length) return;
+  let cur = get();
+  const patch: Partial<NexusState> = {};
+  const globalAdd: NexusEvent[] = [];
+  const runAdd = new Map<string, NexusEvent[]>();
+  let lastSeq = cur.lastSeq;
+  for (const ev of evs) {
+    if (ev.seq) {
+      if (seenSeqs.has(ev.seq)) continue; // duplicate (reconnect replay)
+      seenSeqs.add(ev.seq);
+      if (seenSeqs.size > 5000) seenSeqs.delete(seenSeqs.values().next().value as number);
+      if (ev.seq > lastSeq) lastSeq = ev.seq;
+    }
+    const { patch: p, rootId } = reduceEvent(cur, ev);
+    Object.assign(patch, p);
+    cur = { ...cur, ...p };
+    globalAdd.push(ev);
+    if (rootId) (runAdd.get(rootId) ?? runAdd.set(rootId, []).get(rootId)!).push(ev);
+  }
+  if (!globalAdd.length) return;
+  patch.lastSeq = lastSeq;
+  patch.lastEventAt = Date.now();
+  patch.events = appendDedup(cur.events, globalAdd, GLOBAL_EVENTS_CAP);
+  if (runAdd.size) {
+    const runEvents = { ...cur.runEvents };
+    for (const [id, list] of runAdd) runEvents[id] = appendDedup(runEvents[id] ?? [], list, RUN_EVENTS_CAP);
+    patch.runEvents = runEvents;
+  }
+  set(patch);
 }
 
 export function applyEvent(ev: NexusEvent) {
-  const s = get();
-  if (ev.seq) {
-    if (seenSeqs.has(ev.seq)) return; // duplicate (reconnect replay)
-    seenSeqs.add(ev.seq);
-    if (seenSeqs.size > 5000) seenSeqs.delete(seenSeqs.values().next().value as number);
-  }
+  applyEvents([ev]);
+}
+
+/** Pure-ish reducer: state patch for one event (+ the root run it belongs to). Side effects: refetch timers only. */
+function reduceEvent(s: NexusState, ev: NexusEvent): { patch: Partial<NexusState>; rootId: string | null } {
   const runs = s.runs;
-  const patch: Partial<NexusState> = {
-    lastSeq: Math.max(s.lastSeq, ev.seq || 0),
-    lastEventAt: Date.now(),
-    events: [...s.events.slice(-(GLOBAL_EVENTS_CAP - 1)), ev],
-  };
+  const patch: Partial<NexusState> = {};
 
   let rootId: string | null = rootRunId(ev.runId, runs);
 
@@ -247,7 +297,14 @@ export function applyEvent(ev: NexusEvent) {
         const d = s.runDetails[run.id];
         if (d) patch.runDetails = { ...s.runDetails, [run.id]: { ...d, run } };
         if (ev.type === 'run.created' && s.followLatest) patch.selectedRunId = run.id;
-        if (ev.type === 'run.created') scheduleRunRefetch(run.id, 250);
+        if (ev.type === 'run.created') {
+          scheduleRunRefetch(run.id, 250);
+          // The core consumes `chaosNextIncident` when an incident starts a run and resets it without
+          // emitting an event: mirror the reset locally (live.ts also refetches /api/settings).
+          if (run.trigger?.kind === 'event' && s.settings?.chaosNextIncident) patch.settings = { ...s.settings, chaosNextIncident: false };
+          const age = Date.now() - Date.parse(run.createdAt);
+          if (!(age > 60_000)) patch.runToast = { runId: run.id, at: Date.now() };
+        }
         if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') scheduleRunRefetch(run.id, 600);
       } else {
         // a child run (subworkflow) appeared: the root graph/nodes will include its nodes
@@ -358,11 +415,7 @@ export function applyEvent(ev: NexusEvent) {
       break;
   }
 
-  if (rootId) {
-    const list = s.runEvents[rootId] ?? [];
-    patch.runEvents = { ...s.runEvents, [rootId]: [...(list.length >= RUN_EVENTS_CAP ? list.slice(1) : list), ev] };
-  }
-  set(patch);
+  return { patch, rootId };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -370,6 +423,30 @@ export function applyEvent(ev: NexusEvent) {
 // ---------------------------------------------------------------------------------------------
 export const actions = {
   setConnection: (c: ConnectionState) => set({ connection: c }),
+  /** Resume cursor for the SSE stream (`?after=`), read from GET /api/health before hydrating. */
+  setCursor: (seq: number) => set({ lastSeq: seq }),
+  /** The core's event log was wiped (lastEventSeq went backwards): drop everything run-scoped. */
+  resetData: () => {
+    seenSeqs.clear();
+    set({
+      lastSeq: 0,
+      runs: {},
+      runDetails: {},
+      runEvents: {},
+      events: [],
+      messages: {},
+      incidents: {},
+      approvals: {},
+      changesets: [],
+      loops: {},
+      gates: {},
+      contexts: {},
+      selectedRunId: null,
+      followLatest: true,
+      runToast: null,
+    });
+  },
+  dismissRunToast: () => set({ runToast: null }),
   selectRun: (runId: string | null, follow = false) => set({ selectedRunId: runId, followLatest: follow }),
   setFollowLatest: (f: boolean) => {
     const st = get();

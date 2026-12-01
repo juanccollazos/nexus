@@ -1,5 +1,5 @@
 /** Live DAG canvas (React Flow + ELK). Reused by the Workflow view and the run detail (mini DAG / replay). */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import {
   Background,
@@ -12,12 +12,14 @@ import {
   getViewportForBounds,
   useReactFlow,
   type Edge,
+  type Node,
 } from '@xyflow/react';
 import { Eye, EyeOff, Loader } from 'lucide-react';
 import type { CompiledGraph, NodeRunView } from '@nexus/contracts';
 import { identityOf, statusMeta } from '../../lib/meta';
 import { useNexus, type GateInfo, type LoopInfo } from '../../store/store';
-import { layoutGraph, loopApexY, type Layout } from './layout';
+import { layoutGraph, layoutKey, loopApexY, peekLayout, type Layout } from './layout';
+import { ActiveSteps, activeItems } from './ActiveSteps';
 import { nodeTypes, type FlowNode } from './nodes';
 import { EDGE_COLORS, edgeTypes, type EdgeState, type FlowEdgeT, type LoopEdgeT } from './edges';
 
@@ -32,6 +34,10 @@ export interface WorkflowCanvasProps {
   onSelectNode?: (id: string | null) => void;
   compact?: boolean;
   className?: string;
+  /** Live Workflow view: show the «En curso» overlay (running / waiting steps). */
+  activeOverlay?: boolean;
+  /** Changing it re-enables auto-fit (e.g. the selected run id). */
+  fitKey?: string;
 }
 
 function edgeState(src?: NodeRunView, tgt?: NodeRunView): EdgeState {
@@ -53,14 +59,20 @@ function loopLabel(graph: CompiledGraph, loopId: string | undefined, iteration: 
   return `${what} · iter ${iteration}/${max}`;
 }
 
-/** Deterministic fit from the ELK bounds (React Flow's queued fitView never resolves in read-only controlled mode). */
-function AutoFit({ layout, layoutKey, compact, containerRef }: { layout: Layout | null; layoutKey: string; compact?: boolean; containerRef: React.RefObject<HTMLDivElement | null> }) {
+/**
+ * Deterministic fit from the ELK bounds (React Flow's queued fitView never resolves in read-only controlled
+ * mode). Re-fits on container resize ONLY while the user has not zoomed/panned by hand; `userMoved` is reset
+ * when the graph structure (or `fitKey`) changes and by the fit-view control.
+ */
+function useAutoFit(layout: Layout | null, key: string, compact: boolean | undefined, containerRef: React.RefObject<HTMLDivElement | null>) {
   const rf = useReactFlow();
+  const userMoved = useRef(false);
+  const fitRef = useRef<(animate: boolean) => void>(() => undefined);
   useEffect(() => {
     const el = containerRef.current;
     if (!layout || !el) return;
-    let first = true;
-    const fit = () => {
+    userMoved.current = false;
+    const fit = (animate: boolean) => {
       const w = el.clientWidth;
       const h = el.clientHeight;
       if (!w || !h) return;
@@ -74,41 +86,71 @@ function AutoFit({ layout, layoutKey, compact, containerRef }: { layout: Layout 
         compact ? 1 : 1.1,
         compact ? '14px' : '34px',
       );
-      void rf.setViewport(vp, { duration: first ? 0 : 350 });
-      first = false;
+      void rf.setViewport(vp, { duration: animate ? 350 : 0 });
     };
-    fit();
-    const ro = new ResizeObserver(() => fit());
+    fitRef.current = fit;
+    fit(false);
+    const ro = new ResizeObserver(() => {
+      if (!userMoved.current) fit(true);
+    });
     ro.observe(el);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layoutKey, layout]);
-  return null;
+  }, [key, layout]);
+  const fitNow = useCallback(() => {
+    userMoved.current = false;
+    fitRef.current(true);
+  }, []);
+  return { userMoved, fitNow };
 }
 
-function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, selectedNodeId, onSelectNode, compact, className }: WorkflowCanvasProps) {
+/** MiniMap colours (module scope: a stable function keeps the minimap from re-rendering its nodes). */
+function miniMapNodeColor(n: Node): string {
+  const d = (n as FlowNode).data;
+  if (d?.g.kind === 'subworkflow') return 'rgba(148,163,184,0.08)';
+  return d?.run ? statusMeta(d.run.status).color : '#334155';
+}
+
+const EMPTY_LAYOUT_STATE = { key: '', layout: null as Layout | null };
+
+function CanvasInner({
+  graph,
+  nodes: runNodes,
+  runIteration = 1,
+  loop,
+  gates,
+  selectedNodeId,
+  onSelectNode,
+  compact,
+  className,
+  activeOverlay,
+  fitKey,
+}: WorkflowCanvasProps) {
   const agents = useNexus((s) => s.agents);
   const [showInferred, setShowInferred] = useState(false);
-  const [layout, setLayout] = useState<Layout | null>(null);
   const [error, setError] = useState<string | null>(null);
   const live = runNodes !== null;
   const containerRef = useRef<HTMLDivElement>(null);
+  const rf = useReactFlow();
 
-  const structureKey = useMemo(
-    () => `${graph.workflowId}@${graph.version}|${graph.nodes.map((n) => n.id).join(',')}|${graph.edges.length}|${showInferred}`,
-    [graph, showInferred],
-  );
+  const structureKey = useMemo(() => layoutKey(graph, showInferred), [graph, showInferred]);
+  // cached layouts are read synchronously (switching runs of the same workflow never flashes a spinner)
+  const [laidOut, setLaidOut] = useState(EMPTY_LAYOUT_STATE);
+  const layout = peekLayout(structureKey) ?? (laidOut.key === structureKey ? laidOut.layout : null);
 
   useEffect(() => {
+    if (peekLayout(structureKey)) return;
     let cancelled = false;
     layoutGraph(graph, showInferred)
-      .then((l) => !cancelled && (setLayout(l), setError(null)))
+      .then((l) => !cancelled && (setLaidOut({ key: structureKey, layout: l }), setError(null)))
       .catch((e) => !cancelled && setError(String(e)));
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [structureKey]);
+
+  const { userMoved, fitNow } = useAutoFit(layout, `${structureKey}#${fitKey ?? ''}`, compact, containerRef);
 
   // loop flash window
   const [, bump] = useState(0);
@@ -215,8 +257,36 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
     return edges;
   }, [layout, graph, runById, live, runIteration, loop, flashing]);
 
+  const showOverlay = !!activeOverlay && !compact && !!runNodes;
+  const overlayItems = useMemo(() => (showOverlay && runNodes ? activeItems(graph, runNodes, agents) : []), [showOverlay, graph, runNodes, agents]);
+  const expectMore = !!runNodes?.some((n) => n.status === 'pending' || n.status === 'ready');
+  const focusNode = useCallback(
+    (id: string) => {
+      const l = layout?.nodes.get(id);
+      const el = containerRef.current;
+      if (!l || !el) return;
+      userMoved.current = true; // a later container resize must not undo this zoom
+      const zoom = Math.max(rf.getZoom(), 1.05);
+      // the node drawer (500 px, max 50%) opens on the right: centre the node in the remaining area
+      const drawer = Math.min(500, el.clientWidth * 0.5);
+      void rf.setCenter(l.absX + l.w / 2 + drawer / 2 / zoom, l.absY + l.h / 2, { zoom, duration: 600 });
+      onSelectNode?.(id);
+    },
+    [layout, rf, onSelectNode, userMoved],
+  );
+
   return (
-    <div ref={containerRef} className={clsx('relative h-full w-full bg-dots', className)}>
+    <div
+      ref={containerRef}
+      className={clsx('relative h-full w-full bg-dots', className)}
+      // minimap drags / wheel are applied programmatically (no source event in onMoveStart): flag them here
+      onPointerDownCapture={(e) => {
+        if ((e.target as Element).closest?.('.react-flow__minimap')) userMoved.current = true;
+      }}
+      onWheelCapture={(e) => {
+        if ((e.target as Element).closest?.('.react-flow__minimap')) userMoved.current = true;
+      }}
+    >
       {!layout && !error && (
         <div className="absolute inset-0 flex items-center justify-center text-fg-subtle">
           <Loader size={18} className="animate-spin" />
@@ -237,28 +307,30 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
         proOptions={{ hideAttribution: true }}
         onNodeClick={(_, n) => onSelectNode?.(n.id)}
         onPaneClick={() => onSelectNode?.(null)}
+        onMoveStart={(event) => {
+          // user gesture (wheel / drag / pinch); programmatic viewport changes have no source event
+          if (event) userMoved.current = true;
+        }}
         zoomOnScroll={!compact}
         panOnScroll={false}
         preventScrolling={!compact}
       >
-        <AutoFit layout={layout} layoutKey={structureKey} compact={compact} containerRef={containerRef} />
         {!compact && <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="rgba(148,163,184,0.16)" />}
-        <Controls showInteractive={false} position="bottom-right" className={compact ? '!scale-90' : undefined} />
-        {!compact && (
-          <MiniMap
-            position="top-right"
-            pannable
-            zoomable
-            nodeColor={(n) => {
-              const d = (n as FlowNode).data;
-              if (d?.g.kind === 'subworkflow') return 'rgba(148,163,184,0.08)';
-              return d?.run ? statusMeta(d.run.status).color : '#334155';
-            }}
-            nodeStrokeWidth={0}
-            style={{ width: 150, height: 90, margin: 12 }}
-          />
-        )}
+        <Controls
+          showInteractive={false}
+          position="bottom-right"
+          className={compact ? '!scale-90' : undefined}
+          onZoomIn={() => {
+            userMoved.current = true;
+          }}
+          onZoomOut={() => {
+            userMoved.current = true;
+          }}
+          onFitView={fitNow}
+        />
+        {!compact && <MiniMap position="top-right" pannable zoomable nodeColor={miniMapNodeColor} nodeStrokeWidth={0} style={MINIMAP_STYLE} />}
       </ReactFlow>
+      {showOverlay && <ActiveSteps items={overlayItems} expectMore={expectMore} selectedNodeId={selectedNodeId} onFocus={focusNode} />}
       {!compact && layout && (
         <div className="pointer-events-auto absolute bottom-3 left-3 flex items-center gap-3 rounded-lg border border-line bg-surface-1/90 px-3 py-1.5 text-[10.5px] text-fg-subtle backdrop-blur">
           <LegendLine label="Dependencia" />
@@ -280,6 +352,7 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
 }
 
 const e2id = (loopEdgeId: string) => `loop:${loopEdgeId}`;
+const MINIMAP_STYLE = { width: 150, height: 90, margin: 12 };
 
 /**
  * Short label for a conditional edge, or null when the edge's source is not the node the
@@ -304,10 +377,12 @@ function LegendLine({ label, color = '#5b6680', dotted, dashed }: { label: strin
   );
 }
 
-export default function WorkflowCanvas(props: WorkflowCanvasProps) {
+function WorkflowCanvas(props: WorkflowCanvasProps) {
   return (
     <ReactFlowProvider>
       <CanvasInner {...props} />
     </ReactFlowProvider>
   );
 }
+
+export default memo(WorkflowCanvas);

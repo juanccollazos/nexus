@@ -1,5 +1,5 @@
 /** Compact, colour-coded live event ticker (newest first). */
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import clsx from 'clsx';
 import { ChevronUp, Radio } from 'lucide-react';
 import type { NexusEvent } from '@nexus/contracts';
@@ -8,7 +8,11 @@ import { fmtTime } from '../../lib/format';
 import { EVENT_LABELS } from '../../lib/meta';
 import { useNexus } from '../../store/store';
 
-export function EventTicker({ events, onSelectNode }: { events: NexusEvent[]; onSelectNode?: (nodeId: string) => void }) {
+const EMPTY: NexusEvent[] = [];
+
+/** `runId` = that root run's history; null = the global ring buffer. Subscribes here so events only re-render the ticker. */
+export const EventTicker = memo(function EventTicker({ runId, onSelectNode }: { runId: string | null; onSelectNode?: (nodeId: string) => void }) {
+  const events = useNexus((s) => (runId ? (s.runEvents[runId] ?? EMPTY) : s.events));
   const agents = useNexus((s) => s.agents);
   const [expanded, setExpanded] = useState(false);
   const [verbose, setVerbose] = useState(false);
@@ -77,4 +81,4 @@ export function EventTicker({ events, onSelectNode }: { events: NexusEvent[]; on
       )}
     </div>
   );
-}
+});

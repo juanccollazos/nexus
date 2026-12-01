@@ -3,11 +3,20 @@
  * children are laid out top → bottom inside them. Loop back-edges are excluded from the layout and drawn
  * as arcs above the graph.
  */
-import ELK from 'elkjs/lib/elk.bundled.js';
-import type { ElkExtendedEdge, ElkNode } from 'elkjs/lib/elk-api';
+import type { ELK as ElkInstance, ElkExtendedEdge, ElkNode } from 'elkjs/lib/elk-api';
 import type { CompiledGraph, GraphEdge, GraphNode } from '@nexus/contracts';
 
-const elk = new ELK();
+// elkjs (~1.4 MB) is code-split: loaded on first layout (or preloaded by the Workflow view).
+let elkPromise: Promise<ElkInstance> | null = null;
+export function loadElk(): Promise<ElkInstance> {
+  elkPromise ??= import('elkjs/lib/elk.bundled.js')
+    .then(({ default: ELK }) => new ELK() as ElkInstance)
+    .catch((e) => {
+      elkPromise = null; // allow a retry (e.g. chunk fetch failed while the dev server restarted)
+      throw e;
+    });
+  return elkPromise;
+}
 
 export const NODE_SIZE: Record<GraphNode['kind'], { w: number; h: number }> = {
   agent: { w: 218, h: 112 },
@@ -68,7 +77,45 @@ export function visibleEdges(graph: CompiledGraph, showAllInferred: boolean): { 
   return { edges: kept, hidden };
 }
 
-export async function layoutGraph(graph: CompiledGraph, showAllInferred = false): Promise<Layout> {
+/** Layouts depend only on the graph structure: cache them (the same DAG is re-laid out on every run switch). */
+const layoutCache = new Map<string, Promise<Layout>>();
+/** Already-resolved layouts, readable synchronously (no spinner flash when switching between runs). */
+const resolvedLayouts = new Map<string, Layout>();
+const LAYOUT_CACHE_MAX = 40;
+
+export function peekLayout(key: string): Layout | undefined {
+  return resolvedLayouts.get(key);
+}
+
+export function layoutKey(graph: CompiledGraph, showAllInferred: boolean): string {
+  return `${graph.workflowId}@${graph.version}|${graph.nodes.map((n) => `${n.id}:${n.kind}:${n.parentId ?? ''}`).join(',')}|${graph.edges.map((e) => e.id).join(',')}|${showAllInferred}`;
+}
+
+export function layoutGraph(graph: CompiledGraph, showAllInferred = false): Promise<Layout> {
+  const key = layoutKey(graph, showAllInferred);
+  const hit = layoutCache.get(key);
+  if (hit) return hit;
+  const p = computeLayout(graph, showAllInferred).then(
+    (l) => {
+      resolvedLayouts.set(key, l);
+      return l;
+    },
+    (e) => {
+      layoutCache.delete(key);
+      throw e;
+    },
+  );
+  layoutCache.set(key, p);
+  if (layoutCache.size > LAYOUT_CACHE_MAX) {
+    const oldest = layoutCache.keys().next().value as string;
+    layoutCache.delete(oldest);
+    resolvedLayouts.delete(oldest);
+  }
+  return p;
+}
+
+async function computeLayout(graph: CompiledGraph, showAllInferred: boolean): Promise<Layout> {
+  const elk = await loadElk();
   const { edges, hidden } = visibleEdges(graph, showAllInferred);
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const childrenOf = new Map<string, GraphNode[]>();

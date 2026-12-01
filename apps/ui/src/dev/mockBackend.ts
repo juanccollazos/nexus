@@ -1030,6 +1030,8 @@ function createRun(opts: { scenarioId: string; chaos: boolean; version: 1 | 2; m
     detail: { run, inputs: { incident }, output: null, graph, nodes: graph.nodes.map(emptyNode), children: [] },
   };
   emit('run.created', runId, { run });
+  // like the core: an incident-triggered run consumes the chaos switch, which resets WITHOUT an event
+  if (!opts.manual && opts.chaos) S.settings.chaosNextIncident = false;
   S.prCounter += 1;
   return {
     rootId: runId,
@@ -1070,7 +1072,9 @@ function init() {
   return historyReady;
 }
 
-export function subscribe(l: Listener) {
+/** Like GET /api/stream?after=<seq>: replays persisted events newer than `after`, then streams live ones. */
+export function subscribe(l: Listener, after?: number) {
+  if (after != null) for (const ev of S.events) if (ev.seq > after) l(ev);
   S.listeners.add(l);
   return () => S.listeners.delete(l);
 }
@@ -1080,7 +1084,6 @@ export function startSimulation() {
   S.started = true;
   setTimeout(() => {
     const ctx = createRun({ scenarioId: 'b1-coupon', chaos: true, version: 1 });
-    S.settings.chaosNextIncident = false;
     void runScenario(ctx);
   }, 2500);
   // agent heartbeats (resources jitter)
@@ -1106,7 +1109,7 @@ export async function mockRequest<T>(method: string, path: string, query: Record
   const key = `${method} ${parts[0]}`;
   switch (key) {
     case 'GET health':
-      return R({ ok: true });
+      return R({ ok: true, lastEventSeq: S.seq });
     case 'GET agents':
       return parts[1] ? R(S.agents[parts[1]] ?? notFound()) : R(Object.values(S.agents));
     case 'GET workflows': {
@@ -1208,7 +1211,6 @@ export async function mockRequest<T>(method: string, path: string, query: Record
     case 'POST demo': {
       const sid = (body as { scenarioId?: string })?.scenarioId ?? 'b1-coupon';
       const ctx = createRun({ scenarioId: sid, chaos: S.settings.chaosNextIncident, version: 2 });
-      S.settings.chaosNextIncident = false;
       void runScenario(ctx);
       return R({ status: 500, body: { error: 'TypeError', incidentId: ctx.incident.id, reported: true } });
     }

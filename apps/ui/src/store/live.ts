@@ -2,10 +2,10 @@
  * Hydration (REST) + live stream (SSE `/api/stream`, reconnect with `?after=<lastSeq>`).
  * In mock mode the stream is fed by the in-browser simulator.
  */
-import type { NexusEvent, NexusEventType } from '@nexus/contracts';
+import type { AgentView, NexusEvent, NexusEventType, NexusSettings } from '@nexus/contracts';
 import { api } from '../lib/api';
 import { isMockMode } from '../lib/mode';
-import { actions, applyEvent, registerDetailFetcher, sortedRootRuns, useNexus } from './store';
+import { actions, applyEvents, registerDetailFetcher, sortedRootRuns, useNexus } from './store';
 
 const EVENT_TYPES: NexusEventType[] = [
   'run.created',
@@ -105,31 +105,140 @@ export async function hydrate(): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// settings (chaos switch): optimistic writes + refetch after incidents consume `chaosNextIncident`
+// ---------------------------------------------------------------------------------------------
+let settingsEpoch = 0;
+let settingsTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Re-reads /api/settings (the core resets `chaosNextIncident` without emitting an event). */
+export function scheduleSettingsRefresh(delay = 400) {
+  if (settingsTimer) clearTimeout(settingsTimer);
+  settingsTimer = setTimeout(() => {
+    settingsTimer = null;
+    const epoch = settingsEpoch;
+    api
+      .getSettings()
+      .then((s) => {
+        // a PUT started meanwhile → its response is the fresher truth
+        if (epoch === settingsEpoch) useNexus.setState({ settings: s });
+      })
+      .catch(() => undefined);
+  }, delay);
+}
+
+export async function updateSettings(patch: Partial<NexusSettings>): Promise<NexusSettings> {
+  settingsEpoch += 1;
+  const prev = useNexus.getState().settings;
+  if (prev) useNexus.setState({ settings: { ...prev, ...patch } }); // optimistic: the switch reacts instantly
+  try {
+    const next = await api.putSettings(patch);
+    settingsEpoch += 1;
+    useNexus.setState({ settings: next });
+    return next;
+  } catch (e) {
+    if (prev) useNexus.setState({ settings: prev });
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// event batching: frames are queued and applied in ONE store update per animation frame
+// (100 ms timer while the tab is hidden, where rAF is paused)
+// ---------------------------------------------------------------------------------------------
+let queue: NexusEvent[] = [];
+let rafId: number | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function flush() {
+  if (rafId != null) cancelAnimationFrame(rafId);
+  if (flushTimer != null) clearTimeout(flushTimer);
+  rafId = null;
+  flushTimer = null;
+  if (!queue.length) return;
+  const batch = queue;
+  queue = [];
+  applyEvents(batch);
+  if (batch.some((e) => e.type === 'incident.created' || (e.type === 'run.created' && !e.payload.run.parentRunId))) scheduleSettingsRefresh();
+}
+
+function enqueue(ev: NexusEvent) {
+  queue.push(ev);
+  if (rafId != null || flushTimer != null) return;
+  if (typeof document !== 'undefined' && document.hidden) {
+    flushTimer = setTimeout(flush, 100);
+  } else {
+    rafId = requestAnimationFrame(flush);
+    flushTimer = setTimeout(flush, 250); // safety net if rAF gets throttled (tab hidden mid-frame)
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // stream
 // ---------------------------------------------------------------------------------------------
 let es: EventSource | null = null;
 let retry = 0;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let stopped = false;
+/** true once the resume cursor came from GET /api/health (so the stream can replay with ?after=). */
+let synced = false;
 
 function handleRaw(data: string) {
   try {
     const ev = JSON.parse(data) as NexusEvent;
-    if (ev && typeof ev === 'object' && 'type' in ev) applyEvent(ev);
+    if (ev && typeof ev === 'object' && 'type' in ev) enqueue(ev);
   } catch (e) {
     console.warn('[nexus] bad SSE frame', e);
   }
 }
 
-function openRealStream() {
+/** Server event cursor. `reachable: false` = core down; `seq: null` = core without `lastEventSeq`. */
+async function probe(): Promise<{ reachable: boolean; seq: number | null }> {
+  try {
+    const h = await api.health();
+    return { reachable: true, seq: typeof h?.lastEventSeq === 'number' ? h.lastEventSeq : null };
+  } catch {
+    return { reachable: false, seq: null };
+  }
+}
+
+function scheduleReconnect() {
   if (stopped) return;
+  actions.setConnection('reconnecting');
+  retry += 1;
+  const delay = Math.min(10_000, 500 * 2 ** Math.min(retry, 5));
+  retryTimer = setTimeout(() => void openRealStream(), delay);
+}
+
+async function openRealStream() {
+  if (stopped) return;
+  actions.setConnection(retry === 0 ? 'connecting' : 'reconnecting');
+  let rehydrateOnOpen = retry > 0 || !!useNexus.getState().hydrateError;
+  if (retry > 0 || !synced) {
+    const p = await probe();
+    if (stopped) return;
+    if (!p.reachable) return scheduleReconnect();
+    const ours = useNexus.getState().lastSeq;
+    if (p.seq != null && (!synced || p.seq < ours)) {
+      if (synced && p.seq < ours) {
+        // the core's event log went backwards (DB wiped / fresh demo): start over from its cursor
+        console.info('[nexus] core event log reset (lastEventSeq %d < %d): re-hydrating', p.seq, ours);
+        actions.resetData();
+        loadedRunExtras.clear();
+      }
+      actions.setCursor(p.seq);
+      synced = true;
+      await hydrate();
+      rehydrateOnOpen = false;
+      if (stopped) return;
+    }
+  }
   const after = useNexus.getState().lastSeq;
   const url = after > 0 ? `/api/stream?after=${after}` : '/api/stream';
-  actions.setConnection(retry === 0 ? 'connecting' : 'reconnecting');
   es = new EventSource(url);
   es.onopen = () => {
     // core came back (or was down at boot): re-hydrate so registry/runs/settings are fresh
-    if (retry > 0 || useNexus.getState().hydrateError) void hydrate();
+    if (rehydrateOnOpen) void hydrate();
+    rehydrateOnOpen = false;
     retry = 0;
     actions.setConnection('open');
   };
@@ -139,34 +248,51 @@ function openRealStream() {
   es.onerror = () => {
     es?.close();
     es = null;
-    if (stopped) return;
-    actions.setConnection('reconnecting');
-    retry += 1;
-    const delay = Math.min(10_000, 500 * 2 ** Math.min(retry, 5));
-    retryTimer = setTimeout(() => {
-      openRealStream();
-    }, delay);
+    scheduleReconnect();
   };
+}
+
+/** Replaces the agents map only when something actually changed (keeps unchanged agent objects stable). */
+function mergeAgents(list: AgentView[]) {
+  const prev = useNexus.getState().agents;
+  let changed = Object.keys(prev).length !== list.length;
+  const next: Record<string, AgentView> = {};
+  for (const a of list) {
+    const old = prev[a.id];
+    if (old && JSON.stringify(old) === JSON.stringify(a)) next[a.id] = old;
+    else {
+      next[a.id] = a;
+      changed = true;
+    }
+  }
+  if (changed) useNexus.setState({ agents: next });
 }
 
 export async function startLive(): Promise<void> {
   stopped = false;
+  // Read the event cursor BEFORE hydrating: everything after it is replayed by the stream (deduped by
+  // seq), so events emitted while the REST snapshots load are not lost.
+  const p = await probe();
+  if (p.seq != null) {
+    actions.setCursor(p.seq);
+    synced = true;
+  }
   if (isMockMode()) {
     const mock = await import('../dev/mockBackend');
     await hydrate();
-    mock.subscribe((ev) => applyEvent(ev));
+    mock.subscribe(enqueue, useNexus.getState().lastSeq);
     actions.setConnection('open');
     mock.startSimulation();
     return;
   }
   await hydrate();
-  openRealStream();
+  void openRealStream();
   // agents' heartbeat-driven status is not always evented; refresh the registry periodically
   setInterval(() => {
     if (useNexus.getState().connection !== 'open') return;
     api
       .listAgents()
-      .then((agents) => useNexus.setState({ agents: Object.fromEntries(agents.map((a) => [a.id, a])) }))
+      .then(mergeAgents)
       .catch(() => undefined);
   }, 15_000);
 }

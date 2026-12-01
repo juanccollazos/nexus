@@ -23,6 +23,8 @@ import { runStatusMeta } from '../../lib/meta';
 import { actions, sortedRootRuns, useNexus } from '../../store/store';
 import { ensureRun } from '../../store/live';
 import { Button, useNow } from '../ui';
+import { ChaosRow, ChaosToggle } from '../chaos';
+import { RunToast } from '../RunToast';
 
 const NAV: Array<{ id: Route['name']; path: string; label: string; icon: typeof Workflow }> = [
   { id: 'workflow', path: '/workflow', label: 'Workflow', icon: Workflow },
@@ -145,43 +147,6 @@ function ActiveRuns() {
   );
 }
 
-function ChaosToggle() {
-  const settings = useNexus((s) => s.settings);
-  const [busy, setBusy] = useState(false);
-  const on = !!settings?.chaosNextIncident;
-  return (
-    <button
-      type="button"
-      disabled={!settings || busy}
-      onClick={async () => {
-        setBusy(true);
-        try {
-          const next = await api.putSettings({ chaosNextIncident: !on });
-          useNexus.setState({ settings: next });
-        } catch (e) {
-          console.warn(e);
-        } finally {
-          setBusy(false);
-        }
-      }}
-      className={clsx(
-        'flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50',
-        on ? 'border-orange-500/50 bg-orange-500/12 text-orange-200' : 'border-line bg-surface-1 text-fg-muted hover:text-fg',
-      )}
-      role="switch"
-      aria-checked={on}
-      title="Aplica el simulacro de caos (RED hace un parche mínimo en la iteración 1) al próximo incidente; luego se desactiva solo."
-    >
-      <Flame size={14} className={on ? 'text-orange-400' : 'text-fg-subtle'} />
-      <span className="hidden 2xl:inline">Simulacro de caos en el próximo incidente</span>
-      <span className="2xl:hidden">Caos próximo incidente</span>
-      <span className={clsx('relative h-4 w-7 rounded-full transition-colors', on ? 'bg-orange-500' : 'bg-surface-4')}>
-        <span className={clsx('absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all', on ? 'left-3.5' : 'left-0.5')} />
-      </span>
-    </button>
-  );
-}
-
 function Popover({ open, onClose, children, className }: { open: boolean; onClose: () => void; children: ReactNode; className?: string }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -212,20 +177,27 @@ function TriggerIncidentMenu() {
   const [busy, setBusy] = useState<string | null>(null);
   const [result, setResult] = useState<{ id: string; text: string; ok: boolean } | null>(null);
   return (
-    <div className="relative">
-      <Button variant="danger" onClick={() => setOpen((o) => !o)} className="py-1.5">
+    <div className="relative shrink-0">
+      <Button variant="danger" onClick={() => setOpen((o) => !o)} className="py-1.5" title={chaos ? 'El próximo incidente se ejecutará con simulacro de caos' : undefined}>
         <Siren size={14} />
         Disparar incidente
         <ChevronDown size={12} />
       </Button>
+      {chaos && (
+        <span
+          className="pointer-events-none absolute -right-1.5 -top-1.5 flex h-[18px] w-[18px] items-center justify-center rounded-full bg-orange-500 text-[#1c0d02] shadow-[0_0_10px_rgba(249,115,22,0.6)] ring-2 ring-surface-0"
+          aria-label="Simulacro de caos activo"
+        >
+          <Flame size={11} fill="currentColor" strokeWidth={2.4} />
+        </span>
+      )}
       <Popover open={open} onClose={() => setOpen(false)} className="w-[380px]">
         <div className="px-2 pb-2 pt-1">
           <div className="text-xs font-semibold text-fg">Petición real a la app desplegada</div>
-          <div className="text-[11px] text-fg-subtle">
-            NEXUS ejecuta la petición contra la tienda en producción; el error se reporta y dispara el workflow.
-            {chaos && <span className="text-orange-300"> El simulacro de caos está activo.</span>}
-          </div>
+          <div className="text-[11px] text-fg-subtle">NEXUS ejecuta la petición contra la tienda en producción; el error se reporta y dispara el workflow.</div>
         </div>
+        <ChaosRow className="mb-2" />
+        <div className="mb-1 border-t border-line" />
         {scenarios.length === 0 && <div className="px-2 py-3 text-xs text-fg-subtle">No hay escenarios (GET /api/demo/scenarios).</div>}
         {scenarios.map((s) => (
           <button
@@ -418,6 +390,13 @@ function HydrateBanner() {
   );
 }
 
+/** Outside the Workflow view (which anchors its own toast above the event ticker). */
+function GlobalRunToast() {
+  const route = useRoute();
+  if (route.name === 'workflow') return null;
+  return <RunToast className="absolute bottom-4 right-4" />;
+}
+
 export function Shell({ children }: { children: ReactNode }) {
   return (
     <div className="flex h-full w-full min-w-[1200px] overflow-hidden bg-bg">
@@ -427,7 +406,10 @@ export function Shell({ children }: { children: ReactNode }) {
         <HydrateBanner />
         {/* `isolate`: page content (React Flow panes, minimap, drawers) keeps its z-indexes inside main
             and can never paint over the top bar's popovers. */}
-        <main className="relative isolate min-h-0 flex-1">{children}</main>
+        <main className="relative isolate min-h-0 flex-1">
+          {children}
+          <GlobalRunToast />
+        </main>
       </div>
     </div>
   );
