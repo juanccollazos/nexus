@@ -277,7 +277,7 @@ export default function RunDetailView({ runId }: { runId: string }) {
         </div>
 
         {/* right: audit tabs */}
-        <div className="flex w-[420px] shrink-0 flex-col bg-surface-1/40">
+        <div className="flex w-[460px] shrink-0 flex-col bg-surface-1/40">
           <Tabs
             value={tab}
             onChange={setTab}

@@ -378,7 +378,9 @@ function TopBar() {
   const route = useRoute();
   const title = NAV.find((n) => n.id === (route.name === 'run' ? 'runs' : route.name))?.label ?? '';
   return (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-line bg-surface-0/80 px-4 backdrop-blur">
+    // `relative z-40`: backdrop-blur creates a stacking context, so the header needs its own z-index
+    // for its popovers (Ejecutar workflow / Disparar incidente) to paint above the page content.
+    <header className="relative z-40 flex h-14 shrink-0 items-center gap-3 border-b border-line bg-surface-0/80 px-4 backdrop-blur">
       <div className="flex items-baseline gap-2.5">
         <span className="bg-gradient-to-r from-sky-300 to-indigo-300 bg-clip-text text-[15px] font-bold tracking-[0.22em] text-transparent">NEXUS</span>
         <span className="hidden text-xs text-fg-faint lg:inline">/</span>
@@ -423,7 +425,9 @@ export function Shell({ children }: { children: ReactNode }) {
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar />
         <HydrateBanner />
-        <main className="relative min-h-0 flex-1">{children}</main>
+        {/* `isolate`: page content (React Flow panes, minimap, drawers) keeps its z-indexes inside main
+            and can never paint over the top bar's popovers. */}
+        <main className="relative isolate min-h-0 flex-1">{children}</main>
       </div>
     </div>
   );

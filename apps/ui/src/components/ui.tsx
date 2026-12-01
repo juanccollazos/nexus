@@ -1,5 +1,5 @@
 /** Small shared UI primitives (dark observability style). */
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import clsx from 'clsx';
 import { ChevronDown, ChevronRight, Copy, Check } from 'lucide-react';
 import { identityOf, statusMeta, type Identity } from '../lib/meta';
@@ -160,8 +160,42 @@ export function Empty({ icon, title, hint, className }: { icon?: ReactNode; titl
 }
 
 export function Tabs<T extends string>({ tabs, value, onChange, className }: { tabs: Array<{ id: T; label: ReactNode; badge?: ReactNode }>; value: T; onChange: (v: T) => void; className?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  // Which edges have hidden tabs → fade them so overflow is visible (instead of tabs looking cut off).
+  const [fade, setFade] = useState({ left: false, right: false });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = () =>
+      setFade({ left: el.scrollLeft > 2, right: el.scrollLeft + el.clientWidth < el.scrollWidth - 2 });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    el.addEventListener('scroll', update, { passive: true });
+    // Vertical mouse wheel scrolls the tab strip horizontally.
+    const wheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      el.scrollLeft += e.deltaY;
+      e.preventDefault();
+    };
+    el.addEventListener('wheel', wheel, { passive: false });
+    return () => {
+      ro.disconnect();
+      el.removeEventListener('scroll', update);
+      el.removeEventListener('wheel', wheel);
+    };
+  }, [tabs.length]);
+  useEffect(() => {
+    ref.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [value]);
+  const mask = `linear-gradient(to right, ${fade.left ? 'transparent, black 28px' : 'black'}, ${fade.right ? 'black calc(100% - 28px), transparent' : 'black'})`;
   return (
-    <div role="tablist" className={clsx('flex items-center gap-0.5 overflow-x-auto border-b border-line px-2', className)}>
+    <div
+      ref={ref}
+      role="tablist"
+      className={clsx('no-scrollbar flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-2', className)}
+      style={{ maskImage: mask, WebkitMaskImage: mask }}
+    >
       {tabs.map((t) => (
         <button
           key={t.id}
@@ -169,7 +203,7 @@ export function Tabs<T extends string>({ tabs, value, onChange, className }: { t
           aria-selected={value === t.id}
           onClick={() => onChange(t.id)}
           className={clsx(
-            'relative flex shrink-0 items-center gap-1 px-2 py-2 text-[11.5px] font-medium transition-colors',
+            'relative flex shrink-0 items-center gap-1 whitespace-nowrap px-[7px] py-2 text-[11.5px] font-medium transition-colors',
             value === t.id ? 'text-fg' : 'text-fg-subtle hover:text-fg-muted',
           )}
         >

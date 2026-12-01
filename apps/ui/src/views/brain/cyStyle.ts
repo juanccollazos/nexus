@@ -44,6 +44,11 @@ export const BRAIN_STYLE: cytoscape.StylesheetJson = [
     style: { shape: 'round-rectangle' },
   },
   {
+    // Low-level, numerous facts: label only once zoomed in (avoids an unreadable label cloud).
+    selector: 'node[type = "File"], node[type = "TestCase"], node[type = "Library"]',
+    style: { 'min-zoomed-font-size': 13 },
+  },
+  {
     selector: 'node[type = "Incident"]',
     style: { shape: 'diamond' },
   },
@@ -147,5 +152,10 @@ export const BRAIN_STYLE: cytoscape.StylesheetJson = [
       'border-opacity': 1,
       'border-width': 3,
     },
+  },
+  {
+    // Nodes the user is looking at always keep their label, whatever the zoom level.
+    selector: 'node.hover, node:selected, node.nuevo, node.actualizado, node.search-hit',
+    style: { 'min-zoomed-font-size': 0, 'z-index': 10, color: '#e7eaf1' },
   },
 ];

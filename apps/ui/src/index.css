@@ -320,3 +320,11 @@ body {
   position: absolute;
   inset: 0;
 }
+
+/* Horizontal strips (tab bars) that scroll without showing a scrollbar; overflow is signalled with a fade mask. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

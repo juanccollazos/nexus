@@ -162,8 +162,15 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
 
   const rfEdges: Edge[] = useMemo(() => {
     if (!layout) return [];
+    const whenById = new Map(graph.nodes.map((n) => [n.id, n.when]));
+    const kindById = new Map(graph.nodes.map((n) => [n.id, n.kind]));
     const edges: Edge[] = layout.edges.map((e) => {
       const st = live ? edgeState(runById.get(e.source), runById.get(e.target)) : 'idle';
+      // Label a conditional entry only on the edge coming from the node its `when` evaluates, with a
+      // short human label (raw expression in the tooltip). Condition nodes already show their branch
+      // ("Sí · continuar") under the diamond, so their outgoing edges stay unlabeled.
+      const when = whenById.get(e.target);
+      const cond = e.conditional && when && kindById.get(e.source) !== 'condition' ? conditionLabel(when, e.source) : null;
       const fe: FlowEdgeT = {
         id: e.id,
         source: e.source,
@@ -176,8 +183,9 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
         data: {
           kind: e.kind === 'inferred' ? 'inferred' : 'dependency',
           state: st,
-          conditional: !!e.conditional,
-          label: e.conditional ? e.label : undefined,
+          conditional: !!cond,
+          label: cond ?? undefined,
+          title: cond ? when : undefined,
           live,
         },
       };
@@ -247,7 +255,7 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
               return d?.run ? statusMeta(d.run.status).color : '#334155';
             }}
             nodeStrokeWidth={0}
-            style={{ width: 150, height: 90 }}
+            style={{ width: 150, height: 90, margin: 12 }}
           />
         )}
       </ReactFlow>
@@ -272,6 +280,18 @@ function CanvasInner({ graph, nodes: runNodes, runIteration = 1, loop, gates, se
 }
 
 const e2id = (loopEdgeId: string) => `loop:${loopEdgeId}`;
+
+/**
+ * Short label for a conditional edge, or null when the edge's source is not the node the
+ * condition evaluates (avoids repeating the same raw expression on every incoming edge).
+ */
+export function conditionLabel(when: string, sourceId: string): string | null {
+  const src = sourceId.split('/').pop() ?? sourceId;
+  if (!new RegExp(`\\bnodes\\.${src}\\b`).test(when)) return null;
+  if (/\.result\s*=\s*true\b/.test(when)) return 'si se cumple';
+  if (/\.result\s*=\s*false\b/.test(when)) return 'si no se cumple';
+  return 'condicional';
+}
 
 function LegendLine({ label, color = '#5b6680', dotted, dashed }: { label: string; color?: string; dotted?: boolean; dashed?: boolean }) {
   return (

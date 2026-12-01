@@ -74,7 +74,7 @@ export function NodeDrawer({ detail, nodeId, onClose, runEvents }: { detail: Run
   ];
 
   return (
-    <aside className="absolute inset-y-0 right-0 z-20 flex w-[480px] max-w-[48%] animate-slide-in-right flex-col border-l border-line bg-surface-1/97 shadow-[-20px_0_40px_-20px_rgba(0,0,0,0.8)] backdrop-blur">
+    <aside className="absolute inset-y-0 right-0 z-20 flex w-[500px] max-w-[50%] animate-slide-in-right flex-col border-l border-line bg-surface-1/97 shadow-[-20px_0_40px_-20px_rgba(0,0,0,0.8)] backdrop-blur">
       <header className="flex items-start gap-3 border-b border-line px-4 py-3">
         {isAgent ? (
           <AgentAvatar id={node?.agentId ?? graphNode.agentId} size={38} pulse={node?.status === 'running'} />

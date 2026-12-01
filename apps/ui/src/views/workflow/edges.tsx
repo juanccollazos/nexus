@@ -10,6 +10,8 @@ export interface FlowEdgeData extends Record<string, unknown> {
   state: EdgeState;
   conditional: boolean;
   label?: string;
+  /** Full condition expression, shown as tooltip of the (short) label. */
+  title?: string;
   live: boolean;
 }
 export type FlowEdgeT = Edge<FlowEdgeData, 'flow'>;
@@ -62,7 +64,7 @@ export const FlowEdge = memo(function FlowEdge(props: EdgeProps<FlowEdgeT>) {
               color: state === 'skipped' ? '#6c768c' : '#c4b5fd',
               textDecoration: state === 'skipped' ? 'line-through' : undefined,
             }}
-            title="Arista condicional (when)"
+            title={data.title ? `Arista condicional — cuando: ${data.title}` : 'Arista condicional (when)'}
           >
             <Split size={9} />
             {data.label}
