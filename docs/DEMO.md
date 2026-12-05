@@ -79,6 +79,7 @@ Tiempos y costes observados (simulacro del 01-12-2026, workflow v2 con VIOLET y 
 - **La app responde `reported:false`:** el túnel no está activo (`pnpm tunnel`) o NEXUS está caído. La app ofrece el relay desde el navegador (`?nexus=<url>`).
 - **`verify_deploy` no termina:** no hay auto-deploy activo (paso 0.2 o `pnpm demo:autodeploy`).
 - **Repetir la demo:** detén `pnpm dev` y ejecuta `pnpm demo:reset --app --data --prune-branches --yes`.
+  `--data` borra `nexus.db`, **incluidas las versiones publicadas desde el Constructor**: descárgalas antes (botón «YAML» en la vista Workflow o `GET /api/workflows/:id/yaml?version=N`).
 
 ## 5. Limitaciones conocidas (honestas)
 

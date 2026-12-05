@@ -23,6 +23,10 @@ agents:
     # VIOLET requests bus:send in its card, but it is NOT granted: shown as "denied" in the UI.
     grant: [repo:read, brain:read]
     secrets: []
+  architect:
+    # ARQUITECTO (workflow builder, ADR-0008): only reads the Brain. It never publishes: a person publishes drafts.
+    grant: [brain:read]
+    secrets: []
 
 gates:
   merge.authorize:

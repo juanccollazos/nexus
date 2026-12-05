@@ -8,19 +8,27 @@ import type {
   BrainStats,
   ChangeSet,
   ContextPacket,
+  CreateDraftRequest,
   DemoScenario,
+  DraftRevision,
+  DraftSummary,
+  DraftView,
   Envelope,
   GraphSnapshot,
   IncidentView,
   NexusEvent,
   NexusSettings,
   NodeDetail,
+  NodeEditOp,
   RunDetail,
   RunRecord,
   RunSummary,
   SearchHit,
   StartRunRequest,
+  WorkflowCatalog,
+  WorkflowDiff,
   WorkflowSummary,
+  WorkflowValidationReport,
   WorkflowView,
 } from '@nexus/contracts';
 import { isMockMode } from './mode';
@@ -30,6 +38,8 @@ export class ApiRequestError extends Error {
     public status: number,
     public code: string,
     message: string,
+    /** `details` of the error body (e.g. validation issues of a 422). */
+    public details?: unknown,
   ) {
     super(message);
   }
@@ -63,8 +73,8 @@ async function request<T>(method: string, path: string, query?: Query, body?: un
     data = text;
   }
   if (!res.ok) {
-    const err = (data ?? {}) as { error?: string; message?: string };
-    throw new ApiRequestError(res.status, err.error ?? 'HTTP', err.message ?? `HTTP ${res.status}`);
+    const err = (data ?? {}) as { error?: string; message?: string; details?: unknown };
+    throw new ApiRequestError(res.status, err.error ?? 'HTTP', err.message ?? `HTTP ${res.status}`, err.details);
   }
   return data as T;
 }
@@ -80,6 +90,25 @@ export const api = {
   // workflows
   listWorkflows: () => request<WorkflowSummary[]>('GET', '/api/workflows'),
   getWorkflow: (id: string, version?: number) => request<WorkflowView>('GET', `/api/workflows/${enc(id)}`, { version }),
+  /** Exact YAML text of a published version (download / export). */
+  workflowYamlUrl: (id: string, version?: number) => `/api/workflows/${enc(id)}/yaml${qs({ version })}`,
+  validateWorkflow: (body: { yaml: string; mode?: 'create' | 'modify' | null; targetId?: string | null; declaredMissing?: Array<{ kind: string; id: string }> }) =>
+    request<WorkflowValidationReport>('POST', '/api/workflows/validate', undefined, body),
+  workflowCatalog: () => request<WorkflowCatalog>('GET', '/api/workflow-catalog'),
+  // workflow builder (ADR-0008)
+  listDrafts: (status?: 'open' | 'published' | 'discarded') => request<DraftSummary[]>('GET', '/api/workflow-drafts', { status }),
+  createDraft: (body: CreateDraftRequest) => request<{ draft: DraftView; runId: string | null }>('POST', '/api/workflow-drafts', undefined, body),
+  getDraft: (id: string) => request<DraftView>('GET', `/api/workflow-drafts/${enc(id)}`),
+  promptDraft: (id: string, prompt: string, author?: string) =>
+    request<{ revision: DraftRevision; runId: string }>('POST', `/api/workflow-drafts/${enc(id)}/prompt`, undefined, { prompt, author }),
+  saveDraft: (id: string, yaml: string, baseRevision: number, author?: string) =>
+    request<DraftRevision>('PUT', `/api/workflow-drafts/${enc(id)}`, undefined, { yaml, baseRevision, author }),
+  editDraft: (id: string, baseRevision: number, ops: NodeEditOp[], author?: string) =>
+    request<DraftRevision>('POST', `/api/workflow-drafts/${enc(id)}/edits`, undefined, { baseRevision, ops, author }),
+  draftDiff: (id: string, from: 'base' | number = 'base', to?: number) => request<WorkflowDiff>('GET', `/api/workflow-drafts/${enc(id)}/diff`, { from, to }),
+  publishDraft: (id: string, body: { revision: number; author?: string; note?: string; force?: boolean }) =>
+    request<{ workflowId: string; version: number; hash: string }>('POST', `/api/workflow-drafts/${enc(id)}/publish`, undefined, body),
+  discardDraft: (id: string) => request<{ ok: boolean }>('POST', `/api/workflow-drafts/${enc(id)}/discard`, undefined, {}),
   // runs
   startRun: (body: StartRunRequest) => request<{ runId: string }>('POST', '/api/runs', undefined, body),
   listRuns: (q?: { limit?: number; status?: string; workflowId?: string }) => request<RunSummary[]>('GET', '/api/runs', q),

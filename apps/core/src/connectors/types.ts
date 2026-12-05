@@ -51,11 +51,28 @@ export class ConnectorError extends Error {
   }
 }
 
+/** What the workflow builder catalog tells the Arquitecto about a connector (Spanish). */
+export interface ConnectorMeta {
+  description: string;
+  /** Expected input fields, e.g. "{ baseUrl, request{method,path,body?}, expect: 'failure'|'success' }". */
+  input?: string;
+  /** Produced output fields. */
+  output?: string;
+  /** Platform-internal (e.g. the builder's own connectors): not offered to the Arquitecto. */
+  internal?: boolean;
+}
+
 export class ConnectorRegistry {
   private readonly map = new Map<string, Connector>();
-  register(uses: string, fn: Connector): this {
+  private readonly metas = new Map<string, ConnectorMeta>();
+  register(uses: string, fn: Connector, meta?: ConnectorMeta): this {
     this.map.set(uses, fn);
+    if (meta) this.metas.set(uses, meta);
     return this;
+  }
+  /** Description for the builder catalog (null when the connector was registered without one). */
+  describe(uses: string): ConnectorMeta | null {
+    return this.metas.get(uses) ?? null;
   }
   get(uses: string): Connector | undefined {
     return this.map.get(uses);

@@ -4,6 +4,7 @@ import {
   Activity,
   BrainCircuit,
   ChevronDown,
+  DraftingCompass,
   Flame,
   History,
   Loader,
@@ -28,6 +29,7 @@ import { RunToast } from '../RunToast';
 
 const NAV: Array<{ id: Route['name']; path: string; label: string; icon: typeof Workflow }> = [
   { id: 'workflow', path: '/workflow', label: 'Workflow', icon: Workflow },
+  { id: 'builder', path: '/constructor', label: 'Constructor', icon: DraftingCompass },
   { id: 'agents', path: '/agents', label: 'Agentes', icon: Users },
   { id: 'comms', path: '/comms', label: 'Comunicaciones', icon: MessagesSquare },
   { id: 'brain', path: '/brain', label: 'Company Brain', icon: BrainCircuit },
@@ -121,7 +123,7 @@ function ConnectionIndicator() {
 
 function ActiveRuns() {
   const runs = useNexus((s) => s.runs);
-  const active = useMemo(() => sortedRootRuns(runs).filter((r) => r.status === 'running' || r.status === 'pending'), [runs]);
+  const active = useMemo(() => sortedRootRuns(runs, { includeBuilder: true }).filter((r) => r.status === 'running' || r.status === 'pending'), [runs]);
   if (!active.length)
     return <div className="hidden items-center gap-1.5 text-xs text-fg-subtle xl:flex">Sin ejecuciones activas</div>;
   return (

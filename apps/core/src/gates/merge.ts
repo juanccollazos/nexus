@@ -20,14 +20,25 @@ export interface GateContext {
 export type GateResult = { allowed: true; output: Record<string, unknown>; reason: string } | { allowed: false; reason: string };
 export type Gate = (input: Record<string, unknown>, ctx: GateContext) => Promise<GateResult>;
 
+/** What the workflow builder catalog tells the Arquitecto about a gate (Spanish). */
+export interface GateMeta {
+  description: string;
+  input?: string;
+}
+
 export class GateRegistry {
   private map = new Map<string, Gate>();
-  register(id: string, gate: Gate): this {
+  private metas = new Map<string, GateMeta>();
+  register(id: string, gate: Gate, meta?: GateMeta): this {
     this.map.set(id, gate);
+    if (meta) this.metas.set(id, meta);
     return this;
   }
   get(id: string) {
     return this.map.get(id);
+  }
+  describe(id: string): GateMeta | null {
+    return this.metas.get(id) ?? null;
   }
   list() {
     return [...this.map.keys()].sort();

@@ -11,6 +11,7 @@ import type { ContextPacket, ContextSeeds, ChangeSetInput, ChangeSetResult } fro
 import type { IncidentView } from './incident.ts';
 import type { Envelope, OutboundMessage } from './message.ts';
 import type { Approval, CompiledGraph, RunDetail, RunRecord, RunSummary, WorkflowDefinition } from './workflow.ts';
+import type { WorkflowProvenance } from './builder.ts';
 
 export interface ApiError {
   error: string; // machine code, e.g. "FORBIDDEN", "NOT_FOUND", "VALIDATION"
@@ -21,7 +22,7 @@ export interface ApiError {
 export const DEFAULT_PORTS = {
   core: 4000,
   ui: 5173,
-  agents: { blue: 4101, red: 4102, yellow: 4103, green: 4104, violet: 4105 } as Record<string, number>,
+  agents: { blue: 4101, red: 4102, yellow: 4103, green: 4104, violet: 4105, architect: 4106 } as Record<string, number>,
 } as const;
 
 /** Endpoint catalog (method + path). Keep in sync with apps/core routes. */
@@ -35,6 +36,20 @@ export const API = {
   // workflows
   listWorkflows: 'GET /api/workflows', // → WorkflowSummary[]
   getWorkflow: 'GET /api/workflows/:id', // ?version= → WorkflowView
+  workflowYaml: 'GET /api/workflows/:id/yaml', // ?version= → text/yaml (exact published text)
+  validateWorkflow: 'POST /api/workflows/validate', // body { yaml, mode?, targetId? } → WorkflowValidationReport
+  workflowCatalog: 'GET /api/workflow-catalog', // → WorkflowCatalog (what the Arquitecto may use)
+  // workflow builder (drafts built by prompt with AI + manual edits) — ADR-0008
+  createDraft: 'POST /api/workflow-drafts', // body CreateDraftRequest → { draft: DraftView, runId: string | null }
+  listDrafts: 'GET /api/workflow-drafts', // ?status= → DraftSummary[]
+  getDraft: 'GET /api/workflow-drafts/:id', // → DraftView
+  getDraftRevision: 'GET /api/workflow-drafts/:id/revisions/:rev', // → DraftRevision
+  promptDraft: 'POST /api/workflow-drafts/:id/prompt', // body { prompt, author? } → { revision, runId }
+  saveDraft: 'PUT /api/workflow-drafts/:id', // body { yaml, baseRevision, author? } → DraftRevision
+  editDraft: 'POST /api/workflow-drafts/:id/edits', // body { baseRevision, ops: NodeEditOp[], author? } → DraftRevision
+  draftDiff: 'GET /api/workflow-drafts/:id/diff', // ?from=base|<rev>&to=<rev> → WorkflowDiff
+  publishDraft: 'POST /api/workflow-drafts/:id/publish', // body { revision, author?, note?, force? } → { workflowId, version, hash }
+  discardDraft: 'POST /api/workflow-drafts/:id/discard', // → { ok }
   // runs
   startRun: 'POST /api/runs', // body StartRunRequest → { runId }
   listRuns: 'GET /api/runs', // ?limit&status&workflowId → RunSummary[]
@@ -89,12 +104,30 @@ export interface WorkflowSummary {
   latestVersion: number;
   versions: number[];
   trigger?: { event: string; filter?: string };
+  /** Who/what produced the latest version (seed file, AI builder, manual edit). */
+  provenance?: WorkflowProvenance | null;
+  /** Platform-internal workflow (e.g. the workflow builder itself). */
+  internal?: boolean;
 }
 
 export interface WorkflowView {
   definition: WorkflowDefinition;
   hash: string;
   graph: CompiledGraph;
+  provenance?: WorkflowProvenance | null;
+}
+
+export interface CreateDraftRequest {
+  mode: 'create' | 'modify';
+  /** modify: workflow to change. */
+  workflowId?: string;
+  /** modify: version to start from (default: latest). */
+  baseVersion?: number;
+  /** Optional first prompt (starts the Arquitecto right away). */
+  prompt?: string;
+  /** create: start from a YAML text instead of a prompt. */
+  yaml?: string;
+  author?: string;
 }
 
 export interface StartRunRequest {

@@ -24,6 +24,8 @@ const EVENT_TYPES: NexusEventType[] = [
   'brain.changeset',
   'llm.call',
   'log',
+  'workflow.draft.updated',
+  'workflow.published',
 ];
 
 const inflight = new Map<string, Promise<void>>();

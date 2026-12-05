@@ -30,7 +30,7 @@ export default function CommsView() {
   const runs = useNexus((s) => s.runs);
   const agents = useNexus((s) => s.agents);
   const messages = useNexus((s) => s.messages);
-  const rootRuns = useMemo(() => sortedRootRuns(runs), [runs]);
+  const rootRuns = useMemo(() => sortedRootRuns(runs, { includeBuilder: true }), [runs]);
   const selected = selectedId ? (messages[selectedId] ?? null) : null;
   const effRun = data.effectiveRunId ? runs[data.effectiveRunId] : null;
 

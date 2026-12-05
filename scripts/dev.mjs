@@ -8,7 +8,7 @@
  *  - GITHUB_TOKEN: from env, else `gh auth token`. Handed ONLY to processes whose policy lists it in `secrets`.
  *  - Agents never receive the master secret.
  *
- * Usage: node scripts/dev.mjs [--only core,ui,blue,red,yellow,green,violet] [--skip ui,violet]
+ * Usage: node scripts/dev.mjs [--only core,ui,blue,red,yellow,green,violet,architect] [--skip ui,violet]
  */
 import { spawn, execSync } from 'node:child_process';
 import { createHmac, randomBytes } from 'node:crypto';
@@ -58,7 +58,7 @@ if (!env.GITHUB_TOKEN) {
 
 const agentToken = (id) => createHmac('sha256', env.NEXUS_MASTER_SECRET).update(id).digest('hex');
 const policies = parseYaml(fs.readFileSync(path.join(ROOT, 'config/policies.yaml'), 'utf8'));
-const PORTS = { core: 4000, ui: 5173, blue: 4101, red: 4102, yellow: 4103, green: 4104, violet: 4105 };
+const PORTS = { core: 4000, ui: 5173, blue: 4101, red: 4102, yellow: 4103, green: 4104, violet: 4105, architect: 4106 };
 const NEXUS_URL = env.NEXUS_URL || `http://localhost:${env.NEXUS_PORT || PORTS.core}`;
 
 const shared = {
@@ -100,11 +100,11 @@ function agentEnv(id) {
 }
 
 // ---- processes -------------------------------------------------------------------------------
-const COLORS = { core: 36, ui: 35, blue: 34, red: 31, yellow: 33, green: 32, violet: 95 };
+const COLORS = { core: 36, ui: 35, blue: 34, red: 31, yellow: 33, green: 32, violet: 95, architect: 96 };
 const children = [];
 function start(name, cmd, cmdArgs, cwd, childEnv) {
   const p = spawn(cmd, cmdArgs, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
-  const tag = `\x1b[${COLORS[name] ?? 37}m${name.padEnd(6)}\x1b[0m│ `;
+  const tag = `\x1b[${COLORS[name] ?? 37}m${name.padEnd(9)}\x1b[0m│ `;
   const pipe = (stream, out) => {
     let buf = '';
     stream.on('data', (d) => {
@@ -137,7 +137,7 @@ if (wanted('core')) {
   });
 }
 
-for (const id of ['blue', 'red', 'yellow', 'green']) {
+for (const id of ['blue', 'red', 'yellow', 'green', 'architect']) {
   if (!wanted(id)) continue;
   const dir = path.join(ROOT, 'agents', id);
   if (!fs.existsSync(path.join(dir, 'src/main.ts'))) {

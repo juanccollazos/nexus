@@ -47,8 +47,8 @@ const B2_SEEDS = {
 describe('ContextEngine scoping (real agent cards)', () => {
   const profiles = loadAgentProfiles();
 
-  it('loads the five agent cards', () => {
-    expect(profiles.map((p) => p.id).sort()).toEqual(['blue', 'green', 'red', 'violet', 'yellow']);
+  it('loads every agent card (maintenance agents + ARQUITECTO)', () => {
+    expect(profiles.map((p) => p.id).sort()).toEqual(['architect', 'blue', 'green', 'red', 'violet', 'yellow']);
   });
 
   for (const seeds of [B2_SEEDS, { signature: B1.signature, text: B1.errorMessage }, { keys: ['incident:inc_b3', 'agent:red', 'user:juanccollazos'] }]) {

@@ -7,6 +7,8 @@
  * GET /api/runs/:id/events?after=<seq> → NexusEvent[] (used by the Execution History replay scrubber).
  */
 import type { AgentView } from './agent.ts';
+import type { WorkflowSummary } from './api.ts';
+import type { DraftSummary, RevisionOrigin, RevisionStatus, WorkflowProvenance } from './builder.ts';
 import type { ChangeSet } from './brain.ts';
 import type { IncidentView } from './incident.ts';
 import type { Envelope } from './message.ts';
@@ -45,6 +47,11 @@ export type NexusEvent =
       'llm.call',
       { nodeId: string | null; agentId: string; model: string; purpose: string; inputTokens: number; outputTokens: number; costUsd: number; durationMs: number; ok: boolean }
     >
-  | EventBase<'log', { level: 'debug' | 'info' | 'warn' | 'error'; source: string; message: string; nodeId?: string }>;
+  | EventBase<'log', { level: 'debug' | 'info' | 'warn' | 'error'; source: string; message: string; nodeId?: string }>
+  | EventBase<
+      'workflow.draft.updated',
+      { draft: DraftSummary; revision: { revision: number; origin: RevisionOrigin; status: RevisionStatus; runId: string | null; error: string | null } }
+    >
+  | EventBase<'workflow.published', { workflow: WorkflowSummary; version: number; provenance: WorkflowProvenance }>;
 
 export type NexusEventType = NexusEvent['type'];

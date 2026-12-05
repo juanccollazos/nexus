@@ -3,6 +3,10 @@
 > Plataforma de orquestación multiagente y *Project Intelligence* para FunnelChat. MVP de demostración:
 > **Autonomous Software Maintenance** (incidente real en producción → análisis → corrección → QA con
 > retroalimentación → release protegido → deploy verificado → aprendizaje en el Company Brain).
+> **Giro conceptual (02-12-2026):** NEXUS pasa a ser la plataforma de agentes de Funnelchat, con una librería de agentes,
+> workflows armados **por prompt con IA** y a mano, decisiones, ruteo de modelos, discusión acotada y el Cerebro de la
+> empresa. Ver [research/05](research/05-plataforma-de-agentes-y-workflows.md). El primer incremento es el constructor de
+> workflows ([ADR-0008](adr/0008-constructor-de-workflows-por-prompt.md)).
 >
 > Documentos relacionados: especificación de comportamiento [`INTEGRATION.md`](INTEGRATION.md) · contratos
 > `packages/contracts/src/*` · investigación [`research/`](research/) · decisiones [`adr/`](adr/).
@@ -111,7 +115,8 @@ flowchart LR
 | **Gatekeeper** | Valida y aplica changesets atómicos (esquema, referencias, concurrencia, contradicciones, procedencia) | `proposeChangeSet()` | `packages/brain` |
 | **Servidor MCP** | Expone el Brain como herramientas de solo lectura acotadas | MCP (stdio / Streamable HTTP) | `packages/brain` |
 | **Agent SDK** | Servidor A2A, cliente de core, `LLMProvider`, `RepoTool` con guardas de permisos | librería | `packages/agent-sdk` |
-| **UI** | 5 vistas: Workflow, Agentes, Comunicaciones, Company Brain, Ejecuciones (en español) | REST + SSE | `apps/ui` |
+| **UI** | 6 vistas: Workflow, Constructor, Agentes, Comunicaciones, Company Brain, Ejecuciones (en español) | REST + SSE | `apps/ui` |
+| **Constructor de workflows** | Borradores con revisiones (IA o manuales), validación contra la plataforma real, diff, publicación de `id@N+1` con procedencia. El propio constructor es un workflow (`workflow-builder@1`: catálogo → ARQUITECTO → validación, con bucle de corrección) | `/api/workflow-drafts`, `/api/workflow-catalog`, `/api/workflows/validate` | `apps/core/src/workflows`, `agents/architect` |
 
 ---
 
@@ -303,6 +308,7 @@ P2). Análisis completo y ruta de adopción (Jaeger, Langfuse): [research/04](re
 | [0005](adr/0005-llm-claude-cli-claude-tarea.md) | LLM vía Claude Code CLI (`claude-tarea`) detrás de `LLMProvider` | SDK Anthropic, AI SDK | — |
 | [0006](adr/0006-controles-de-release-reales.md) | Controles de release reales (aprobación ligada al SHA, token de un solo uso, branch protection, verificación de deploy) | Simulación, GitHub Actions | — |
 | [0007](adr/0007-core-typescript-agente-go.md) | Core en TypeScript + agente VIOLET en Go; migración del core a Go/Temporal post‑demo | Todo TS, core en Go | [01](research/01-orquestacion.md) |
+| [0008](adr/0008-constructor-de-workflows-por-prompt.md) | Workflows por prompt con el agente ARQUITECTO (el constructor es un workflow), validados contra la plataforma, editables a mano y publicados por una persona con procedencia | Endpoint directo con LLM en el core, formato intermedio propio, IA que publica | [05](research/05-plataforma-de-agentes-y-workflows.md) |
 
 ---
 
@@ -362,3 +368,8 @@ P2). Análisis completo y ruta de adopción (Jaeger, Langfuse): [research/04](re
 
 Invariante de todas las fases: **los contratos de cable (A2A, MCP, REST, SSE, YAML) no cambian de forma
 incompatible**; por eso los agentes y la UI sobreviven a la sustitución del motor, el bus y el almacenamiento.
+
+**Actualización 02-12-2026 (giro a plataforma).** El constructor de workflows por prompt, un ítem de la fase 3, se
+adelantó y ya está hecho (ADR-0008). El roadmap revisado (piloto sobre Jerry, `human.approval`, agentes declarativos en
+`AGENT.md`, ruteo de modelos por nodo, nodo `router`, discusión acotada, convergencia con el Plan Cerebro y camino a
+clientes) está en [research/05 §7](research/05-plataforma-de-agentes-y-workflows.md#7-fases-piloto-y-métricas).

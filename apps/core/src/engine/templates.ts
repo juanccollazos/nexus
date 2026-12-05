@@ -7,7 +7,8 @@ import jsonata from 'jsonata';
 
 type Expr = ReturnType<typeof jsonata>;
 const cache = new Map<string, Expr>();
-const TEMPLATE_RE = /\{\{([\s\S]+?)\}\}/g;
+/** Matches each `{{ expr }}` template (global: use with matchAll). */
+export const TEMPLATE_RE = /\{\{([\s\S]+?)\}\}/g;
 const SINGLE_RE = /^\s*\{\{([\s\S]+?)\}\}\s*$/;
 
 export class TemplateError extends Error {

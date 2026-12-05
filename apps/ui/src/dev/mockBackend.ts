@@ -35,6 +35,7 @@ import {
   maintenanceGraph,
   releaseGraph,
 } from './fixtures';
+import { ApiRequestError } from '../lib/api';
 
 type Listener = (ev: NexusEvent) => void;
 type EvType = NexusEvent['type'];
@@ -1100,6 +1101,11 @@ function notFound(): never {
   throw Object.assign(new Error('No encontrado (mock)'), { status: 404 });
 }
 
+/** The workflow builder needs the real core (ARQUITECTO + validation): the simulator only lists. */
+function builderNeedsCore(): never {
+  throw new ApiRequestError(501, 'MOCK', 'El Constructor necesita el core real: abre la UI sin ?mock=1 (pnpm dev)');
+}
+
 export async function mockRequest<T>(method: string, path: string, query: Record<string, unknown>, body: unknown): Promise<T> {
   await init();
   await new Promise((r) => setTimeout(r, 60 + Math.random() * 120));
@@ -1201,6 +1207,27 @@ export async function mockRequest<T>(method: string, path: string, query: Record
       }
       return notFound();
     }
+    case 'GET workflow-drafts':
+      return parts[1] ? builderNeedsCore() : R([]);
+    case 'GET workflow-catalog': {
+      const skills = Object.values(S.agents).flatMap((a) =>
+        a.profile.capabilities.map((id) => ({
+          id,
+          name: a.card.skills.find((k) => k.id === id)?.name ?? id,
+          description: a.card.skills.find((k) => k.id === id)?.description ?? a.profile.responsibility,
+          agents: [{ id: a.id, displayName: a.profile.displayName, status: a.status }],
+          online: a.status === 'online' || a.status === 'busy',
+          input: null,
+          output: null,
+        })),
+      );
+      const connectors = ['incident.triage', 'http.replay', 'brain.similar_incidents', 'scope.check', 'deploy.verify'].map((id) => ({ id, description: id, input: null, output: null }));
+      return R({ skills, connectors, gates: [{ id: 'merge.authorize', description: 'Gate de merge', input: null }], triggers: [], workflows: [], messageTypes: [], dslSchema: null, examples: [] });
+    }
+    case 'POST workflow-drafts':
+    case 'PUT workflow-drafts':
+    case 'POST workflows':
+      return builderNeedsCore();
     case 'GET settings':
       return R(S.settings);
     case 'PUT settings':

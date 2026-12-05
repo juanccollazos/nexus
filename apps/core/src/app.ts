@@ -22,6 +22,9 @@ import { registerRoutes } from './api/routes.ts';
 import { registerStream, type StreamOptions } from './api/stream.ts';
 import { registerTunnelGuard } from './api/guard.ts';
 import { ReplayLedger } from './connectors/replay-ledger.ts';
+import { registerBuilderConnectors } from './connectors/builder.ts';
+import { DraftService } from './workflows/drafts.ts';
+import { registerBuilderRoutes } from './api/builder-routes.ts';
 import { HttpError, redact } from './util.ts';
 
 export interface NexusConfig {
@@ -93,6 +96,8 @@ export interface Nexus {
   mergeGate: MergeGate;
   settings: SettingsStore;
   incidents: IncidentService;
+  /** Workflow builder drafts (ADR-0008). */
+  drafts: DraftService;
   views: RunViews;
   brain: BrainService;
   fetch: typeof fetch;
@@ -144,7 +149,13 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
     (db.prepare('SELECT root_run_id FROM runs WHERE id = ?').get(runId) as { root_run_id: string } | undefined)?.root_run_id ?? null;
   const approvals = new ApprovalService(db, events, rootOf);
   const mergeGate = new MergeGate(db, events, registry, approvals);
-  const gates = new GateRegistry().register('merge.authorize', mergeGate.authorize);
+  const gates = new GateRegistry().register('merge.authorize', mergeGate.authorize, {
+    description:
+      'Autoriza el merge de un PR solo si existe una aprobación de QA (principal con qa:approve) para el repo, PR y headSha exactos; emite un token de merge de un solo uso para el agente de la skill indicada.',
+    input: '{ repo, prNumber, headSha, requiredPermission: "qa:approve", grantToSkill: "code.merge" } → output { token, approvalId, expiresAt, grantedTo }',
+  });
+  // Workflow builder connectors need live state (registry, store, gates): registered on whichever registry is used.
+  registerBuilderConnectors(connectors, { registry, workflows, connectors, gates });
   const replayLedger = new ReplayLedger();
 
   const engine = new Engine(
@@ -166,6 +177,8 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
     { agentWaitSec: config.agentWaitSec ?? envNumber('NEXUS_AGENT_WAIT_SEC'), ...opts.engine },
   );
   engine.recoverInterrupted();
+  const drafts = new DraftService({ db, events, engine, settings, registry, workflows, connectors, gates });
+  drafts.recover();
   const incidents = new IncidentService(db, events, engine, workflows, settings, opts.brain, {
     ingestToken: config.ingestToken,
     demoRepo: config.demoRepo,
@@ -219,6 +232,7 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
     mergeGate,
     settings,
     incidents,
+    drafts,
     views,
     brain: opts.brain,
     fetch: fetchImpl,
@@ -238,5 +252,6 @@ export async function createNexus(config: NexusConfig, opts: CreateNexusOptions)
   };
   registerStream(app, events, opts.stream);
   registerRoutes(app, nx);
+  registerBuilderRoutes(app, nx);
   return nx;
 }

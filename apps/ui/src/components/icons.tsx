@@ -3,6 +3,7 @@ import {
   BrainCircuit,
   Cog,
   Diamond,
+  DraftingCompass,
   FlaskConical,
   Hexagon,
   Layers,
@@ -29,6 +30,7 @@ const ICONS: Record<string, LucideIcon> = {
   cog: Cog,
   diamond: Diamond,
   layers: Layers,
+  'drafting-compass': DraftingCompass,
 };
 
 export function iconFor(name: string | null | undefined): LucideIcon {

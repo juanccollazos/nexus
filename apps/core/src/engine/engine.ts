@@ -79,6 +79,8 @@ const isTerminal = (s: NodeStatus) => TERMINAL_NODE_STATUSES.includes(s);
 const FAILED_LIKE: NodeStatus[] = ['failed', 'upstream_failed', 'blocked', 'cancelled'];
 const VALID_OUTCOMES = ['resolved', 'unresolved', 'exhausted', 'error'];
 const INTERRUPTED = 'Interrumpido por reinicio de NEXUS core';
+/** Max nesting of subworkflow runs (same bound as buildGraph's expansion). */
+const MAX_SUBWORKFLOW_DEPTH = 5;
 
 export class Engine {
   private runs = new Map<string, RunRt>();
@@ -937,6 +939,15 @@ export class Engine {
         error: { code: 'UNKNOWN_WORKFLOW', message: `Subworkflow ${n.def.workflow}@${n.def.version ?? 'latest'} not found`, retryable: false },
       };
     }
+    // Defense in depth against subworkflow cycles (a → b → a): the validator rejects them, the engine caps nesting.
+    let depth = 0;
+    for (let p: RunRt | null = run; p; p = p.parent) depth++;
+    if (depth > MAX_SUBWORKFLOW_DEPTH) {
+      return {
+        kind: 'error',
+        error: { code: 'SUBWORKFLOW_DEPTH', message: `Too many nested subworkflows (> ${MAX_SUBWORKFLOW_DEPTH}): cycle between workflows?`, retryable: false },
+      };
+    }
     const child = this.createRun(wf, {
       inputs: input,
       options: run.options,
@@ -1015,9 +1026,14 @@ export class Engine {
     this.afterTerminal(run);
   }
 
+  /**
+   * Effective iteration limit of a loop: the workflow's `maxIterations`, capped by the run option (settings).
+   * The option is a CEILING, never an override: a workflow that asks for 2 iterations gets 2 even when the
+   * global setting says 3 (INTEGRATION §5).
+   */
   private maxIterations(run: RunRt, loop: LoopDef): number {
     const o = run.options.maxIterations;
-    if (typeof o === 'number' && Number.isInteger(o) && o >= 1 && o <= 10) return o;
+    if (typeof o === 'number' && Number.isInteger(o) && o >= 1 && o <= 10) return Math.min(o, loop.maxIterations);
     return loop.maxIterations;
   }
 

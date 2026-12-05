@@ -1,4 +1,4 @@
-/** Tiny history-API router (no dependency): /workflow, /agents, /comms, /brain, /runs, /runs/:id. */
+/** Tiny history-API router (no dependency): /workflow, /constructor[/:draftId], /agents, /comms, /brain, /runs, /runs/:id. */
 import { useSyncExternalStore } from 'react';
 
 const listeners = new Set<() => void>();
@@ -30,6 +30,7 @@ export function useSearchParams(): URLSearchParams {
 
 export type Route =
   | { name: 'workflow'; runId: string | null }
+  | { name: 'builder'; draftId: string | null }
   | { name: 'agents' }
   | { name: 'comms' }
   | { name: 'brain' }
@@ -39,6 +40,8 @@ export type Route =
 export function parseRoute(path: string): Route {
   const parts = path.split('/').filter(Boolean);
   switch (parts[0]) {
+    case 'constructor':
+      return { name: 'builder', draftId: parts[1] ? decodeURIComponent(parts[1]) : null };
     case 'agents':
       return { name: 'agents' };
     case 'comms':

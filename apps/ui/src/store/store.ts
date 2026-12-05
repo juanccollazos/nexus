@@ -4,11 +4,13 @@
  * mirroring how GET /api/runs/:id flattens them.
  */
 import { create } from 'zustand';
+import { BUILDER_WORKFLOW_ID } from '@nexus/contracts';
 import type {
   AgentView,
   Approval,
   ChangeSet,
   DemoScenario,
+  DraftSummary,
   Envelope,
   IncidentView,
   NexusEvent,
@@ -84,6 +86,8 @@ export interface NexusState {
   messagePulse: { id: string; at: number } | null;
   /** Last root run created live (drives the «nueva ejecución» toast). */
   runToast: { runId: string; at: number } | null;
+  /** Workflow builder drafts seen live (`workflow.draft.updated`): the Constructor refetches on change. */
+  drafts: Record<string, DraftSummary & { headStatus: string; seq: number }>;
 }
 
 export const useNexus = create<NexusState>(() => ({
@@ -114,6 +118,7 @@ export const useNexus = create<NexusState>(() => ({
   followLatest: true,
   messagePulse: null,
   runToast: null,
+  drafts: {},
 }));
 
 const set = useNexus.setState;
@@ -162,9 +167,15 @@ export function isRootRun(r: RunSummary) {
   return !r.parentRunId;
 }
 
-export function sortedRootRuns(runs: Record<string, RunSummary>): RunSummary[] {
+/** Runs of the workflow builder (ARQUITECTO): they never take over the Workflow view («seguir última», toast). */
+export function isBuilderRun(r: RunSummary) {
+  return r.workflowId === BUILDER_WORKFLOW_ID;
+}
+
+/** Root runs, newest first. Builder runs are left out unless `includeBuilder` (Ejecuciones, Comunicaciones, «En curso»). */
+export function sortedRootRuns(runs: Record<string, RunSummary>, opts: { includeBuilder?: boolean } = {}): RunSummary[] {
   return Object.values(runs)
-    .filter(isRootRun)
+    .filter((r) => isRootRun(r) && (opts.includeBuilder || !isBuilderRun(r)))
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
 }
 
@@ -296,14 +307,14 @@ function reduceEvent(s: NexusState, ev: NexusEvent): { patch: Partial<NexusState
       if (!run.parentRunId) {
         const d = s.runDetails[run.id];
         if (d) patch.runDetails = { ...s.runDetails, [run.id]: { ...d, run } };
-        if (ev.type === 'run.created' && s.followLatest) patch.selectedRunId = run.id;
+        if (ev.type === 'run.created' && s.followLatest && !isBuilderRun(run)) patch.selectedRunId = run.id;
         if (ev.type === 'run.created') {
           scheduleRunRefetch(run.id, 250);
           // The core consumes `chaosNextIncident` when an incident starts a run and resets it without
           // emitting an event: mirror the reset locally (live.ts also refetches /api/settings).
           if (run.trigger?.kind === 'event' && s.settings?.chaosNextIncident) patch.settings = { ...s.settings, chaosNextIncident: false };
           const age = Date.now() - Date.parse(run.createdAt);
-          if (!(age > 60_000)) patch.runToast = { runId: run.id, at: Date.now() };
+          if (!(age > 60_000) && !isBuilderRun(run)) patch.runToast = { runId: run.id, at: Date.now() };
         }
         if (run.status === 'completed' || run.status === 'failed' || run.status === 'cancelled') scheduleRunRefetch(run.id, 600);
       } else {
@@ -402,6 +413,16 @@ function reduceEvent(s: NexusState, ev: NexusEvent): { patch: Partial<NexusState
     case 'incident.updated': {
       const i = ev.payload.incident;
       patch.incidents = { ...s.incidents, [i.id]: i };
+      break;
+    }
+    case 'workflow.published': {
+      const w = ev.payload.workflow;
+      patch.workflows = s.workflows.some((x) => x.id === w.id) ? s.workflows.map((x) => (x.id === w.id ? w : x)) : [...s.workflows, w];
+      break;
+    }
+    case 'workflow.draft.updated': {
+      const d = ev.payload.draft;
+      patch.drafts = { ...s.drafts, [d.id]: { ...d, headStatus: ev.payload.revision.status, seq: ev.seq } };
       break;
     }
     case 'brain.changeset': {

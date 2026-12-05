@@ -20,8 +20,42 @@ export interface FlowNodeData extends Record<string, unknown> {
   w: number;
   h: number;
   dim: boolean;
+  /** Workflow builder preview: what the draft did to this node (ring + chip). */
+  flag?: NodeFlag | null;
 }
 export type FlowNode = Node<FlowNodeData>;
+
+export type NodeFlag = 'added' | 'modified' | 'missing' | 'error';
+export const NODE_FLAG_META: Record<NodeFlag, { label: string; color: string }> = {
+  added: { label: 'nuevo', color: '#22c55e' },
+  modified: { label: 'modificado', color: '#38bdf8' },
+  missing: { label: 'faltante', color: '#f59e0b' },
+  error: { label: 'error', color: '#ef4444' },
+};
+
+/** Wraps a node renderer with the builder flag overlay (no effect when `data.flag` is empty). */
+function withFlag(Inner: React.ComponentType<NodeProps<FlowNode>>) {
+  return memo(function Flagged(props: NodeProps<FlowNode>) {
+    const f = props.data.flag;
+    if (!f) return <Inner {...props} />;
+    const m = NODE_FLAG_META[f];
+    return (
+      <>
+        <Inner {...props} />
+        <div
+          className={clsx('pointer-events-none absolute -inset-[5px] rounded-[15px] border-2', f === 'missing' && 'border-dashed')}
+          style={{ borderColor: m.color, boxShadow: `0 0 18px -6px ${m.color}` }}
+        />
+        <span
+          className="pointer-events-none absolute -top-2.5 right-3 rounded-md px-1.5 py-[1px] text-[10px] font-bold uppercase tracking-wide"
+          style={{ background: `color-mix(in srgb, ${m.color} 22%, #0d1119)`, color: m.color, boxShadow: `inset 0 0 0 1px ${m.color}` }}
+        >
+          {m.label}
+        </span>
+      </>
+    );
+  });
+}
 
 function Handles() {
   return (
@@ -260,9 +294,9 @@ export const GroupNode = memo(function GroupNode({ data }: NodeProps<FlowNode>) 
 });
 
 export const nodeTypes = {
-  agent: AgentNode,
-  system: SystemNode,
-  condition: ConditionNode,
-  gate: GateNode,
+  agent: withFlag(AgentNode),
+  system: withFlag(SystemNode),
+  condition: withFlag(ConditionNode),
+  gate: withFlag(GateNode),
   subworkflow: GroupNode,
 };

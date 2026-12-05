@@ -70,6 +70,8 @@ export const MESSAGE_TYPE_META: Record<MessageType, MessageTypeMeta> = {
   'info.request': { label: 'Consulta', color: '#38bdf8', plumbing: false },
   'info.response': { label: 'Respuesta', color: '#38bdf8', plumbing: false },
   notification: { label: 'Notificación', color: '#94a3b8', plumbing: false },
+  'workflow.draft': { label: 'Propuesta de workflow', color: '#14b8a6', plumbing: false },
+  'workflow.validation': { label: 'Informe de validación', color: '#f59e0b', plumbing: false },
 };
 export const messageTypeMeta = (t: string): MessageTypeMeta =>
   MESSAGE_TYPE_META[t as MessageType] ?? { label: t, color: '#94a3b8', plumbing: false };
@@ -105,6 +107,7 @@ const FALLBACK: Record<string, Identity> = {
   yellow: { id: 'yellow', name: 'YELLOW', role: 'Quality Assurance Engineer', color: '#EAB308', icon: 'flask-conical' },
   green: { id: 'green', name: 'GREEN', role: 'Knowledge Engineer', color: '#22C55E', icon: 'brain-circuit' },
   violet: { id: 'violet', name: 'VIOLET', role: 'Security Reviewer', color: '#8B5CF6', icon: 'shield-check' },
+  architect: { id: 'architect', name: 'ARQUITECTO', role: 'Workflow Architect', color: '#14B8A6', icon: 'drafting-compass' },
 };
 
 export function identityOf(id: string | null | undefined, agents: Record<string, AgentView>): Identity {
@@ -123,7 +126,7 @@ export function identityOf(id: string | null | undefined, agents: Record<string,
   return PSEUDO_IDENTITIES[id] ?? FALLBACK[id] ?? { id, name: id.toUpperCase(), role: 'Agente', color: '#94a3b8', icon: 'bot' };
 }
 
-export const SWIMLANE_ORDER = ['monitor', 'nexus', 'blue', 'red', 'yellow', 'violet', 'green'];
+export const SWIMLANE_ORDER = ['monitor', 'nexus', 'architect', 'blue', 'red', 'yellow', 'violet', 'green'];
 
 // --------------------------------------------------------------------------------------------
 // Company Brain node types
@@ -190,4 +193,6 @@ export const EVENT_LABELS: Record<string, string> = {
   'brain.changeset': 'Brain',
   'llm.call': 'LLM',
   log: 'Log',
+  'workflow.draft.updated': 'Borrador',
+  'workflow.published': 'Publicación',
 };

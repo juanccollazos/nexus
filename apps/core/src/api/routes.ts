@@ -43,7 +43,7 @@ const listQ = (v: unknown) =>
   typeof v === 'string' && v.trim() ? v.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
 const boolQ = (v: unknown) => v === 'true' || v === '1';
 
-function parse<T extends z.ZodType>(schema: T, body: unknown, what: string): z.infer<T> {
+export function parse<T extends z.ZodType>(schema: T, body: unknown, what: string): z.infer<T> {
   const r = schema.safeParse(body ?? {});
   if (!r.success) throw new HttpError(400, 'VALIDATION', `Invalid ${what}`, r.error.issues);
   return r.data;
@@ -128,6 +128,7 @@ export function registerRoutes(app: FastifyInstance, nx: Nexus) {
     return {
       definition: cw.def,
       hash: cw.hash,
+      provenance: workflows.provenanceOf(cw.def.id, cw.def.version),
       graph: buildGraph(cw, {
         resolveWorkflow: (wid, ver) => workflows.get(wid, ver),
         resolveAgent: (skill, pinned) => registry.anyProviderOf(skill, pinned)?.id ?? null,

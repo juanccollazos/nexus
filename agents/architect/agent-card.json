@@ -1,0 +1,98 @@
+{
+  "protocolVersion": "0.3.0",
+  "name": "ARQUITECTO — Workflow Architect",
+  "description": "Diseña y modifica workflows de NEXUS Flow a partir de pedidos en lenguaje natural, usando solo las capacidades del catálogo (librería de agentes, conectores y gates).",
+  "url": "http://localhost:4106/a2a",
+  "preferredTransport": "JSONRPC",
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false,
+    "stateTransitionHistory": true,
+    "extensions": [
+      {
+        "uri": "https://nexus.funnelchat.dev/extensions/agent-profile/v1",
+        "description": "NEXUS agent profile (identity, permissions, knowledge scope, constraints)",
+        "required": false,
+        "params": {
+          "id": "architect",
+          "displayName": "ARQUITECTO",
+          "role": "Workflow Architect",
+          "color": "#14B8A6",
+          "icon": "drafting-compass",
+          "responsibility": "Traducir pedidos en lenguaje natural a workflows YAML válidos (crear o modificar), declarar las capacidades que faltan en la librería y corregir los errores que reporta la validación.",
+          "capabilities": [
+            "workflow.design"
+          ],
+          "tools": [
+            {
+              "id": "catalog.read",
+              "description": "Catálogo de skills, conectores, gates y workflows que entrega NEXUS"
+            },
+            {
+              "id": "llm.structured",
+              "description": "Razonamiento con salida estructurada (YAML + cambios + capacidades faltantes), sin herramientas"
+            }
+          ],
+          "permissions": [
+            "brain:read"
+          ],
+          "knowledgeScope": {
+            "nodeTypes": [
+              "Project",
+              "Application",
+              "Service",
+              "Component",
+              "Process",
+              "BusinessRule",
+              "Decision",
+              "Pattern"
+            ],
+            "edgeTypes": [],
+            "maxHops": 1,
+            "maxNodes": 15,
+            "fields": {},
+            "includeSimilarIncidents": false,
+            "includeHistory": false
+          },
+          "constraints": {
+            "timeoutSec": 600,
+            "maxConcurrency": 1,
+            "maxLlmCallsPerTask": 2,
+            "protectedBranches": [
+              "main"
+            ],
+            "writablePaths": []
+          },
+          "model": {
+            "provider": "claude-cli",
+            "model": "sonnet"
+          },
+          "runtime": {
+            "language": "typescript",
+            "framework": "@nexus/agent-sdk"
+          },
+          "io": {}
+        }
+      }
+    ]
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "skills": [
+    {
+      "id": "workflow.design",
+      "name": "Diseñar workflow",
+      "description": "Crea o modifica un workflow YAML de NEXUS Flow a partir de un pedido en lenguaje natural y del catálogo de capacidades; corrige los errores de validación del intento anterior.",
+      "tags": [
+        "workflow",
+        "builder",
+        "planning"
+      ]
+    }
+  ]
+}

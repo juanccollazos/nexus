@@ -170,4 +170,17 @@ describe('loops', () => {
     expect(blue.dispatches.filter((d) => d.run.runId === run.id)).toHaveLength(2);
     expect(t.nx.views.messages(run.id).filter((m) => m.type === 'qa.report')).toHaveLength(1);
   });
+
+  it('run option maxIterations is a ceiling, never raises the workflow limit', async () => {
+    // the global setting (3) must not override a workflow that asks for 2 iterations (pilot: "limita a 2 vueltas")
+    const cw = t.nx.workflows.registerYaml(WF('loop-ceiling', 2, true), 'test');
+    const run = t.nx.engine.startRun({ workflowId: cw.def.id, inputs: {}, options: { maxIterations: 3 } });
+    const summary = await t.waitRun(run.id);
+    expect(summary.outcome).toBe('exhausted');
+    expect(summary.iteration).toBe(2);
+    // …and a lower setting still caps a workflow that allows more
+    const cw4 = t.nx.workflows.registerYaml(WF('loop-capped', 4, true), 'test');
+    const run4 = t.nx.engine.startRun({ workflowId: cw4.def.id, inputs: {}, options: { maxIterations: 2 } });
+    expect((await t.waitRun(run4.id)).iteration).toBe(2);
+  });
 });

@@ -1,7 +1,7 @@
 /** Workflow view (protagonist): live DAG of the selected run (auto-follows new runs) or the workflow definition. */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
-import { ChevronDown, Crosshair, ExternalLink, Flame, GitBranch, Loader, Radio, RotateCcw, Square, Workflow as WorkflowIcon } from 'lucide-react';
+import { ChevronDown, Crosshair, Download, ExternalLink, Flame, GitBranch, Loader, Radio, RotateCcw, Sparkles, Square, Workflow as WorkflowIcon } from 'lucide-react';
 import type { RunDetail, RunSummary } from '@nexus/contracts';
 import { api } from '../../lib/api';
 import { elapsedMs, fmtAgo, fmtCost, fmtDuration } from '../../lib/format';
@@ -344,6 +344,49 @@ function CancelRunButton({ runId }: { runId: string }) {
 // ---------------------------------------------------------------------------------------------
 const defState = { wf: 'autonomous-maintenance', version: null as number | null };
 
+/** Shows a workflow definition (e.g. right after publishing it from the Constructor). */
+export function openDefinition(id: string, version: number | null = null) {
+  defState.wf = id;
+  defState.version = version;
+  actions.selectRun(null, false);
+  window.dispatchEvent(new Event('nexus:defchange'));
+  navigate('/workflow');
+}
+
+const ORIGIN_CHIP: Record<string, { label: string; color: string }> = {
+  ai: { label: 'IA', color: '#14b8a6' },
+  manual: { label: 'manual', color: '#38bdf8' },
+  mixed: { label: 'IA + manual', color: '#14b8a6' },
+};
+
+/** «Modificar con IA»: opens a draft of this workflow in the Constructor. */
+function ModifyWithAi({ workflowId, version }: { workflowId: string; version: number | undefined }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <Button
+      variant="outline"
+      disabled={busy}
+      title={err ?? 'Abrir un borrador de este workflow en el Constructor (prompt con IA o edición manual)'}
+      className={err ? 'text-red-300' : undefined}
+      onClick={async () => {
+        setBusy(true);
+        setErr(null);
+        try {
+          const r = await api.createDraft({ mode: 'modify', workflowId, baseVersion: version });
+          navigate(`/constructor/${r.draft.draft.id}`);
+        } catch (e) {
+          setErr((e as Error).message);
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      {busy ? <Loader size={12} className="animate-spin" /> : <Sparkles size={12} />} Modificar con IA
+    </Button>
+  );
+}
+
 function DefinitionHeaderPlaceholder() {
   const workflows = useNexus((s) => s.workflows);
   const [, force] = useState(0);
@@ -385,9 +428,27 @@ function DefinitionHeaderPlaceholder() {
           </button>
         ))}
       </div>
+      {wf?.provenance && ORIGIN_CHIP[wf.provenance.origin] && v === wf.latestVersion && (
+        <Chip
+          color={ORIGIN_CHIP[wf.provenance.origin]!.color}
+          title={`v${wf.latestVersion} publicada desde el Constructor${wf.provenance.author ? ` por ${wf.provenance.author}` : ''}${wf.provenance.prompts.length ? `\nPedidos: ${wf.provenance.prompts.join(' · ')}` : ''}`}
+        >
+          {ORIGIN_CHIP[wf.provenance.origin]!.label}
+        </Chip>
+      )}
       <span className="min-w-0 flex-1 truncate text-xs text-fg-subtle" title={wf?.description}>
         {wf?.description}
       </span>
+      {wf && (
+        <a
+          href={api.workflowYamlUrl(wf.id, v)}
+          className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-fg-muted hover:bg-surface-3 hover:text-fg"
+          title="Descargar el YAML exacto de esta versión"
+        >
+          <Download size={12} /> YAML
+        </a>
+      )}
+      {wf && !wf.internal && <ModifyWithAi workflowId={wf.id} version={v} />}
     </div>
   );
 }

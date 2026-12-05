@@ -23,6 +23,8 @@ export const MESSAGE_TYPES = [
   'info.request', // any → any (ad-hoc question)
   'info.response',
   'notification',
+  'workflow.draft', // ARQUITECTO → nexus: proposed workflow YAML (workflow builder)
+  'workflow.validation', // nexus → ARQUITECTO: validation report of the previous attempt (builder loop)
 ] as const;
 export type MessageType = (typeof MESSAGE_TYPES)[number];
 export const MessageTypeSchema = z.enum(MESSAGE_TYPES);

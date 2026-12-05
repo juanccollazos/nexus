@@ -22,6 +22,7 @@ UI language: **Spanish**. Code, identifiers, logs: English.
 | YELLOW | `agents/yellow` | 4103 | common + `GITHUB_TOKEN` |
 | GREEN | `agents/green` | 4104 | common |
 | VIOLET (Go) | `agents/violet` | 4105 | common (`bin/violet` or `go run .`) |
+| ARQUITECTO | `agents/architect` | 4106 | common, no GitHub token (workflow builder, §13) |
 | UI | `apps/ui` | 5173 | `VITE_NEXUS_URL`; Vite proxies `/api` → `http://localhost:4000` |
 
 Common agent env: `AGENT_ID, AGENT_PORT, AGENT_URL, NEXUS_URL, NEXUS_AGENT_TOKEN, NEXUS_DATA_DIR, NEXUS_ROOT,
@@ -79,8 +80,11 @@ Data dir `.nexus-data/` (gitignored): `nexus.db` (core), `brain.db` (brain), `wo
 
 ## 5. Workflow engine semantics ("NEXUS Flow")
 
-Definitions: `workflows/*.yaml` → `WorkflowDefinitionSchema`. Registry key `id@version`; store yaml + sha256 hash;
-runs pin `workflowId + version`. Latest version is used unless specified. Subworkflows resolved by `workflow` + `version`.
+Definitions: `workflows/*.yaml` (seed files) → `WorkflowDefinitionSchema`. Registry key `id@version`; store yaml +
+sha256 hash + **provenance** (`seed | ai | manual | mixed`, §13); runs pin `workflowId + version`. Latest version is used
+unless specified. Subworkflows resolved by `workflow` + `version`. Versions published by the workflow builder live only
+in `nexus.db` (`workflow_defs`): a seed file never overwrites them, and `pnpm demo:reset --data` deletes them — export
+them first (`GET /api/workflows/:id/yaml`).
 
 **Templates.** Any string value inside `input`, `context.seeds`, `outputs` (recursively through arrays/objects)
 may contain `{{ <JSONata> }}`. Exactly one template ⇒ raw value (object/array/number…); otherwise string
@@ -119,7 +123,8 @@ When ready: evaluate `when` (false ⇒ `skipped`), resolve `input` → execute b
 
 **Loops (control back-edges).** When node `loop.from` reaches `completed`, evaluate its loops **before** scheduling
 its dependents. If `when` is true:
-- if `run.iteration < maxIterations` (maxIterations = total executions of the region, including the first):
+- if `run.iteration < maxIterations` (maxIterations = total executions of the region, including the first;
+  `run.options.maxIterations` — the global setting — is a **ceiling**: `min(option, loop.maxIterations)`, never an override):
   `run.iteration += 1`; region = `loop.to` + all its DAG descendants (includes parallel siblings like `scope_check`
   and everything downstream such as `release`, `learn`); save their outputs to `loop.previous`; cancel any running
   task in the region; reset them to `pending` with the new iteration and attempt 1; if `feedback` is set, create a
@@ -167,6 +172,13 @@ All connectors are pure functions of their input (+ brain/http access). They mus
 | `brain.similar_incidents` | `{signature, components[], text, excludeKeys[]}` | `{matches:[{key,title,score,reason,solutions:[{key,label}],patterns:[{key,label}]}], count, recurring}` | Delegates to `BrainService.findSimilarIncidents` (text search ignores the trailing ` — METHOD /path`). Matches < 0.3 are dropped; `recurring` = some match ≥ 0.5 (same signature 1.0, same component 0.6). |
 | `scope.check` | `{allowed[], expected[], changed[], justified[{file,justification}], alwaysAllowed[] (prefixes)}` | `{ok, checked, outOfScope:[{file, justified, justification}]}` | `ok` = every changed file ∈ allowed ∪ expected, or starts with an alwaysAllowed prefix, or is justified. |
 | `deploy.verify` | `{baseUrl, expectedSha, replay}` | `{verified, deployedSha, url, waitedMs, replay:{status, ok, bodyExcerpt}}` | Poll `GET ${baseUrl}/api/version` every 5 s until `sha` equals/starts with `expectedSha` (node timeout bounds it). Then replay the incident request (up to 3 retries on status 0/502/503/504, 3 s apart): must be < 500, else fail with `"Fix not effective in production"` (retryable:false). |
+
+Workflow builder connectors (internal: registered in `app.ts` with live state, hidden from the catalog; §13):
+
+| `uses` | Input | Output |
+|---|---|---|
+| `workflow.catalog` | `{}` | `{catalog: WorkflowCatalog, summary}` — skills of registered agents (trimmed io JSON Schemas), connectors and gates with descriptions, trigger events, workflows, message types, DSL JSON Schema, examples |
+| `workflow.validate` | `{yaml, mode, targetId, declaredMissing[]}` | `WorkflowValidationReport` without `graph` (`{ok, publishable, issues[], workflowId, version, name, nodeCount, summary}`); strict mode; **never throws** on an invalid YAML (the builder loop needs `ok:false`) |
 
 | `gate` | Input | Output |
 |---|---|---|
@@ -286,3 +298,53 @@ history is built by GREEN. All seed facts have `provenance.source = "seed"`.
 Adding a dependency: `pnpm --filter <your-package> add <dep>` (never at the root). Do not commit (the lead
 commits). Each final report must include: what was built, how to run/test it, test results, contract gaps, known
 limitations, and anything another owner must do.
+
+## 13. Workflow builder (prompt with AI + manual edits) — ADR-0008
+
+**Drafts.** A draft (`wfd_<hex>`) is a sequence of revisions of ONE workflow YAML: revision 0 `base` (the published
+version a `modify` draft starts from), then `ai` revisions (one builder run each) and `manual` revisions (YAML text or
+node operations). Revision status: `generating | ready | invalid | failed`. One `generating` revision per draft (409
+`GENERATING`). Manual saves and node edits carry `baseRevision` = current head (409 `STALE_REVISION` otherwise).
+Tables `workflow_drafts`, `workflow_draft_revisions` (schema v2; `workflow_defs.provenance` added by migration).
+
+**Builder workflow** `workflows/workflow-builder.v1.yaml` (internal, no trigger, reserved id): `catalog` (system) →
+`design` (agent, skill `workflow.design`, message `workflow.draft`) → `validate` (system), loop `fix_validation`
+(`validate → design` while `ok = false`, max 3, feedback message `workflow.validation`). `DraftService.prompt` starts
+it with inputs `{draftId, mode, prompt, history, baseYaml, currentYaml, targetId}`; `onRunFinished` stores the
+ARQUITECTO output (`WorkflowDesignOutput`: `yaml, summary, changes[], assumptions[], missingCapabilities[], questions[]`)
+re-validated in non-strict mode. 503 `ARCHITECT_OFFLINE` when no online agent provides `workflow.design`.
+
+**Validation** (`apps/core/src/workflows/validate.ts`, issues with YAML line/col, Spanish messages):
+YAML parse · schema · DAG (unknown refs, cycles, loops) · skills provided by a registered agent (error; **blocker**
+when declared in `missingCapabilities`; warning when no provider is online) · pinned agent · connectors · gates ·
+subworkflows (exist, not self, not reserved, **no indirect cycle** a → b → a through published versions; the engine
+also caps subworkflow nesting at 5) · JSONata syntax of `when`/`condition`/loop `when`/`trigger.filter`/every
+`{{ }}` · conditions written with braces · unknown expression roots (warning) · `loop.*` outside a loop region (warning)
+· message types · loop feedback ancestry (warning) · **skip cascade** (`all_success` node depending on a node with
+`when`: error in strict/builder mode, warning by hand) · `nodes.X.output` of an optional X without `nodes.X.status`
+(warning) · unknown / duplicate trigger events, missing `outputs.outcome` (warnings) · `required` skill inputs not
+passed (warning) · literal `baseUrl` on `http.replay`/`deploy.verify` and literal values under secret-looking keys
+(warnings) · ids (`modify` keeps `targetId`, `create` needs a new id, reserved ids) · ≤ 60 nodes, ≤ 64 KB. Internal
+capabilities (builder connectors, the `workflow.design` skill) are not usable by authored workflows. The validator
+never throws (alias bombs and parse failures become `YAML_PARSE` issues).
+`ok` = no errors; `publishable` = no errors and no blockers. At most 50 revisions per draft (409 `TOO_MANY_REVISIONS`).
+A failed `POST /api/workflow-drafts` leaves no draft behind. Manual edits and `setVersion` keep the author's text
+except the changed lines, and fall back to the re-stringified document whenever that would change the data.
+
+**Publish.** `POST /api/workflow-drafts/:id/publish {revision}` re-validates (422 `NOT_PUBLISHABLE` with the issues),
+refuses a modify draft whose base is no longer the latest version unless `force` (409 `BASE_OUTDATED`), stamps
+`version = max+1` in the YAML text (comments preserved), registers it with `registerNew` (never overwrites, 409
+`VERSION_EXISTS`) and its provenance `{origin, draftId, revision, prompts[], author, parentVersion, note, publishedAt}`,
+closes the draft and emits `workflow.published`. Runs already started keep their pinned version. A
+`settings.triggerVersions` pin still wins for incident triggers (the draft view exposes it as `pinnedTriggerVersion`).
+
+**Text, never the parsed definition.** API JSON masks keys named token/secret/authorization (`release` has
+`mergeToken: "{{ … }}"`), so drafts, diffs, edits and publishing always work on the YAML text.
+
+**Endpoints** (UI-facing, no agent auth; the tunnel guard keeps them off public hosts): `GET /api/workflow-catalog`,
+`POST /api/workflows/validate`, `GET /api/workflows/:id/yaml`, `GET|POST /api/workflow-drafts`,
+`GET /api/workflow-drafts/:id`, `GET /api/workflow-drafts/:id/revisions/:rev`, `POST /api/workflow-drafts/:id/prompt`,
+`PUT /api/workflow-drafts/:id`, `POST /api/workflow-drafts/:id/edits`, `GET /api/workflow-drafts/:id/diff?from=base|<rev>&to=<rev>`,
+`POST /api/workflow-drafts/:id/publish`, `POST /api/workflow-drafts/:id/discard`. Events: `workflow.draft.updated`,
+`workflow.published` (global, `runId: null`).
+

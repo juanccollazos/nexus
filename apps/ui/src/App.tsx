@@ -12,12 +12,14 @@ const loaders = {
   brain: () => import('./views/brain/BrainView'),
   runs: () => import('./views/runs/RunsView'),
   run: () => import('./views/runs/RunDetailView'),
+  builder: () => import('./views/builder/BuilderView'),
 };
 const AgentsView = lazy(loaders.agents);
 const CommsView = lazy(loaders.comms);
 const BrainView = lazy(loaders.brain);
 const RunsView = lazy(loaders.runs);
 const RunDetailView = lazy(loaders.run);
+const BuilderView = lazy(loaders.builder);
 
 /** Warm the split chunks once the app is idle so navigating during the demo never shows a spinner. */
 function prefetchViews() {
@@ -65,6 +67,9 @@ export default function App() {
       break;
     case 'run':
       view = <RunDetailView runId={route.runId} />;
+      break;
+    case 'builder':
+      view = <BuilderView draftId={route.draftId} />;
       break;
     default:
       view = <WorkflowView routeRunId={route.runId} />;

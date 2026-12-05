@@ -1,0 +1,79 @@
+# NEXUS Flow — Constructor de workflows (ADR-0008)
+# Un pedido en lenguaje natural → el ARQUITECTO propone el YAML completo → NEXUS lo valida contra la
+# plataforma real (skills de la librería de agentes, conectores, gates, JSONata, DAG) → si no es válido,
+# el informe de validación vuelve al ARQUITECTO como retroalimentación (máx. 3 vueltas).
+# El resultado queda como revisión de un BORRADOR: publicar una versión nueva siempre lo decide una persona.
+# Lo lanza el servicio de borradores (POST /api/workflow-drafts…/prompt); no tiene trigger propio.
+# Es interno: no se puede modificar desde el propio constructor.
+id: workflow-builder
+version: 1
+name: Constructor de workflows
+description: >-
+  El ARQUITECTO diseña o modifica un workflow a partir de un pedido en lenguaje natural; NEXUS valida
+  el YAML y, si tiene errores, se los devuelve para que los corrija antes de mostrar el borrador.
+inputs:
+  draftId: "Borrador al que pertenece la revisión"
+  mode: "create | modify"
+  prompt: "Pedido en lenguaje natural"
+  history: "Turnos anteriores del borrador [{prompt, summary, origin}]"
+  baseYaml: "YAML de la versión publicada de partida (modify)"
+  currentYaml: "YAML actual del borrador (puede incluir ediciones manuales)"
+  targetId: "Id del workflow que se modifica (modify)"
+
+nodes:
+  - id: catalog
+    kind: system
+    name: Reunir el catálogo
+    description: Skills de la librería de agentes, conectores, gates, workflows existentes y ejemplos.
+    uses: workflow.catalog
+
+  - id: design
+    kind: agent
+    name: Diseñar el workflow
+    description: El ARQUITECTO escribe (o modifica) el YAML a partir del pedido, el catálogo y la versión actual.
+    skill: workflow.design
+    message: { type: workflow.draft }
+    timeoutSec: 600
+    retry: { max: 1, backoffSec: 5 }
+    context:
+      seeds:
+        text: "{{ inputs.prompt }}"
+    input:
+      mode: "{{ inputs.mode }}"
+      prompt: "{{ inputs.prompt }}"
+      history: "{{ inputs.history }}"
+      baseYaml: "{{ inputs.baseYaml }}"
+      currentYaml: "{{ inputs.currentYaml }}"
+      targetId: "{{ inputs.targetId }}"
+      catalog: "{{ nodes.catalog.output.catalog }}"
+      iteration: "{{ run.iteration }}"
+      feedback: "{{ loop.feedback }}"
+      previousYaml: "{{ loop.previous.design.output.yaml }}"
+
+  - id: validate
+    kind: system
+    name: Validar el YAML
+    description: Comprueba el YAML contra la plataforma (esquema, DAG, skills, conectores, gates, expresiones).
+    uses: workflow.validate
+    input:
+      yaml: "{{ nodes.design.output.yaml }}"
+      mode: "{{ inputs.mode }}"
+      targetId: "{{ inputs.targetId }}"
+      declaredMissing: "{{ nodes.design.output.missingCapabilities }}"
+
+loops:
+  - id: fix_validation
+    name: Corregir errores de validación
+    from: validate
+    to: design
+    when: "nodes.validate.output.ok = false"
+    maxIterations: 3
+    feedback:
+      node: validate
+      messageType: workflow.validation
+
+outputs:
+  outcome: "{{ nodes.validate.output.ok = true ? 'resolved' : 'unresolved' }}"
+  workflowId: "{{ nodes.validate.output.workflowId }}"
+  summary: "{{ nodes.design.output.summary }}"
+  validation: "{{ nodes.validate.output.summary }}"

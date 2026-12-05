@@ -20,7 +20,7 @@ import { identityOf, statusMeta } from '../../lib/meta';
 import { useNexus, type GateInfo, type LoopInfo } from '../../store/store';
 import { layoutGraph, layoutKey, loopApexY, peekLayout, type Layout } from './layout';
 import { ActiveSteps, activeItems } from './ActiveSteps';
-import { nodeTypes, type FlowNode } from './nodes';
+import { nodeTypes, type FlowNode, type NodeFlag } from './nodes';
 import { EDGE_COLORS, edgeTypes, type EdgeState, type FlowEdgeT, type LoopEdgeT } from './edges';
 
 export interface WorkflowCanvasProps {
@@ -38,6 +38,8 @@ export interface WorkflowCanvasProps {
   activeOverlay?: boolean;
   /** Changing it re-enables auto-fit (e.g. the selected run id). */
   fitKey?: string;
+  /** Workflow builder preview: per-node flags (nuevo / modificado / faltante / error). */
+  flags?: Record<string, NodeFlag>;
 }
 
 function edgeState(src?: NodeRunView, tgt?: NodeRunView): EdgeState {
@@ -125,6 +127,7 @@ function CanvasInner({
   className,
   activeOverlay,
   fitKey,
+  flags,
 }: WorkflowCanvasProps) {
   const agents = useNexus((s) => s.agents);
   const [showInferred, setShowInferred] = useState(false);
@@ -196,11 +199,12 @@ function CanvasInner({
           w: l.w,
           h: l.h,
           dim: false,
+          flag: flags?.[g.id] ?? null,
         },
       });
     }
     return out;
-  }, [layout, graph, runById, agents, flashSet, gates, selectedNodeId, live]);
+  }, [layout, graph, runById, agents, flashSet, gates, selectedNodeId, live, flags]);
 
   const rfEdges: Edge[] = useMemo(() => {
     if (!layout) return [];

@@ -5,7 +5,7 @@ import path from 'node:path';
 
 export type Db = DatabaseSync;
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -133,13 +133,54 @@ CREATE TABLE IF NOT EXISTS incidents (
 );
 CREATE INDEX IF NOT EXISTS incidents_sig ON incidents(signature);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workflow_drafts (
+  id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL,
+  workflow_id TEXT,
+  base_version INTEGER,
+  status TEXT NOT NULL,
+  head_revision INTEGER NOT NULL,
+  published_version INTEGER,
+  author TEXT,
+  title TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workflow_draft_revisions (
+  draft_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  origin TEXT NOT NULL,
+  status TEXT NOT NULL,
+  prompt TEXT,
+  yaml TEXT,
+  hash TEXT,
+  design TEXT,
+  validation TEXT,
+  run_id TEXT,
+  error TEXT,
+  author TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (draft_id, revision)
+);
+CREATE INDEX IF NOT EXISTS workflow_draft_revisions_run ON workflow_draft_revisions(run_id);
 `;
+
+/**
+ * Additive migrations for databases created by an older schema (CREATE TABLE IF NOT EXISTS does not add
+ * columns). v1 → v2: workflow_defs.provenance (workflow builder, ADR-0008).
+ */
+function migrate(db: DatabaseSync) {
+  const cols = db.prepare('PRAGMA table_info(workflow_defs)').all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'provenance')) db.exec('ALTER TABLE workflow_defs ADD COLUMN provenance TEXT');
+}
 
 export function openDb(file: string): Db {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrate(db);
   db.prepare('INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
   return db;
 }

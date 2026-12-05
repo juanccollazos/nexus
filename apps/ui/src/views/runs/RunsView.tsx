@@ -24,7 +24,7 @@ export default function RunsView() {
       .catch(() => undefined)
       .finally(() => setLoading(false));
   }, []);
-  const all = useMemo(() => sortedRootRuns(runs), [runs]);
+  const all = useMemo(() => sortedRootRuns(runs, { includeBuilder: true }), [runs]);
   const list = all.filter((r) => filter === 'all' || (filter === 'running' ? r.status === 'running' || r.status === 'pending' : r.status === filter));
   const finished = all.filter((r) => r.status === 'completed' || r.status === 'failed');
   const resolved = all.filter((r) => r.outcome === 'resolved').length;
